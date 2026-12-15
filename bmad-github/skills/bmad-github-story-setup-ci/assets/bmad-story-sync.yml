@@ -49,6 +49,7 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
           ISSUE_NUMBER: ${{ github.event.issue.number }}
+          STATE_REASON: ${{ github.event.issue.state_reason }}
           GITHUB_REPOSITORY: ${{ github.repository }}
           ARTIFACTS: ${{ steps.bmad-config.outputs.artifacts }}
         run: |
@@ -61,7 +62,21 @@ jobs:
             "$ISSUE_MAP")
 
           if [ -z "$STORY_KEY" ]; then
-            echo "Issue #$ISSUE_NUMBER is not mapped to a BMAD story. Skipping."
+            # Agents also put status:* labels on issues that are not stories. Without
+            # this, a completed non-story issue keeps its stale in-progress/review label.
+            STALE=$(gh issue view "$ISSUE_NUMBER" --json labels \
+              --jq '[.labels[].name | select(startswith("status:") and . != "status:done")] | length')
+            if [ "$STATE_REASON" = "completed" ] && [ "$STALE" != "0" ]; then
+              gh issue edit "$ISSUE_NUMBER" \
+                --remove-label "status:backlog" \
+                --remove-label "status:ready" \
+                --remove-label "status:in-progress" \
+                --remove-label "status:review" \
+                --add-label "status:done"
+              echo "Issue #$ISSUE_NUMBER is not a BMAD story; moved its status label to status:done."
+            else
+              echo "Issue #$ISSUE_NUMBER is not mapped to a BMAD story. Skipping."
+            fi
             exit 0
           fi
 

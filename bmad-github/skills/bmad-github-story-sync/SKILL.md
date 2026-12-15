@@ -178,6 +178,20 @@ Idempotent. If CI already set `status:done`, this is a no-op.
 For the final report, remember: story key, issue number, merged PR number (or "manual-close"), whether each write was 
 applied or skipped (idempotent no-op).
 
+### Step 5: Fix stale labels on closed issues that are not stories
+
+Agents also put `status:*` labels on issues outside the issue map. Find the closed ones that kept a stale label:
+
+```
+gh issue list --state closed --limit 1000 --json number,stateReason,labels \
+  --jq '.[] | select(.stateReason == "COMPLETED")
+        | select([.labels[].name | select(startswith("status:") and . != "status:done")] | length > 0)
+        | .number'
+```
+
+Skip any number that is in the issue map (Phase 2 owns those). For each remaining number, run the Step 3 label edit.
+Report them in a separate "Non-story issues" line.
+
 ---
 
 ## Phase 4: Check Epic Completion
@@ -260,6 +274,7 @@ BMAD file writes:
   - epics promoted to done: <N / 0>
 
 GitHub label sync: <N updated / 0 — already current>
+Non-story issues:  <N stale labels moved to status:done / 0>
 
 Cleanup performed:
   - <count> worktrees removed
