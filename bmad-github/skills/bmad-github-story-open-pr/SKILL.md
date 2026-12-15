@@ -18,50 +18,28 @@ A calling skill passes:
 - `{issue_number}`
 - `{plan_file}` — the ticket's `bmad-build` plan
 
-When invoked directly, resolve whatever was not passed, in Phase 1.
+When invoked directly, the ticket comes from the branch name.
 
 ---
 
 ## On Activation
 
-### Load Config
-
-1. `{project-root}` is the nearest folder containing `_bmad/`, from the working directory upward. In a linked git
-   worktree that has no `_bmad/`, use the main checkout: the parent of
-   `git rev-parse --path-format=absolute --git-common-dir`.
-2. Run:
-   ```
-   uv run "{project-root}/_bmad/scripts/resolve_config.py" --project-root "{project-root}" --key core.output_folder
-   ```
-   `{output_folder}` is `core.output_folder` with `{project-root}` replaced, default `{project-root}/_bmad-output`.
-3. `{tickets}` stands for `uv run "{project-root}/_bmad/method/scripts/tickets.py" --project-root "{project-root}"`.
-4. Read `{project-root}/_bmad/custom/ticketing-store-config.toml`: `[tickets] repo`, when set, is `{repo}` (pass
-   `-R {repo}` to every `gh issue` and `gh pr` call); `{status-in-progress}`, `{status-review}` and the other status
-   labels are the values under `[tickets.status]`, default `backlog`, `in-progress`, `review`.
-5. If the command fails, `uv` is missing, or `{project-root}/_bmad/method/scripts/tickets.py` does not exist, report the
-   output and HALT:
-   ```
-   bmad-github 3 needs BMad v7 with the Method module, and uv. Install uv (https://docs.astral.sh/uv/), then run
-   `npx bmad-method` and `bmad setup`. For BMad v6.12, use bmad-github 2.x.
-   ```
+Invoke the `bmad-github-story-context` skill. It resolves `{project-root}`, `{output_folder}`, the store's `{repo}`,
+`{repo-flag}`, `{issue-prefix}` and status labels, and `{context}`. If a calling skill passed the ticket (see Inputs),
+tell the context skill the ticket is already known; otherwise it resolves the ticket from the branch name.
 
 ---
 
-## Phase 1: Resolve Missing Inputs
+## Phase 1: Check the Inputs
 
-Skip this phase when the calling skill passed every input.
-
-1. Run `git branch --show-current`. If the branch does not start with `story/`, HALT:
+1. When no calling skill passed the ticket: if `{context}` is not `worktree`, HALT:
    ```
    Story Open PR runs from a story worktree (branch story/<ref>-<slug>). Current branch: <branch>.
    ```
-2. `{ticket_key}` = the branch name without `story/`. `{ref}`: its leading `<epic id>.<entry id>`; for a 2.x branch
-   `<N>-<M>-<slug>`, `<N>.<M>`; otherwise `<ticket_key>.md`, a backlog ticket's file.
-3. Run `{tickets} find {ref}`: `{type}`, `{title}`, `{issue_number}` (`tracker_id`) and `{plan_file}` (`plan`).
-   If `{issue_number}` is empty, HALT: the ticket is not on GitHub; ask Sofia (`bmad-agent-po`) to publish it.
-
-If the working tree is not clean (`git status --porcelain`), show the changes and ask the user whether to commit them
-first. HALT and wait for the answer.
+   Otherwise use the context skill's `{ticket_key}`, `{ref}`, `{type}`, `{title}`, `{issue_number}` and `{plan_file}`.
+2. If `{issue_number}` is empty, HALT: the ticket is not on GitHub; ask Sofia (`bmad-agent-po`) to publish it.
+3. If the working tree is not clean (`git status --porcelain`), show the changes and ask the user whether to commit them
+   first. HALT and wait for the answer.
 
 ---
 
@@ -87,7 +65,7 @@ The PR and the issue get the **same labels**, except status labels, which live o
 
 1. The issue's labels, without status labels:
    ```
-   gh issue view {issue_number} --json labels --jq '.labels[].name'
+   gh issue view {issue_number} {repo-flag} --json labels --jq '.labels[].name'
    ```
 2. File-based labels from the branch diff:
    ```
@@ -102,8 +80,10 @@ The PR and the issue get the **same labels**, except status labels, which live o
    - `package.json`, `pnpm-lock.yaml` → `dependencies`
    - `*.test.ts`, `*.test.js`, `__tests__/**` → `qa`
 3. Merge both into one unique set: the **shared label set**.
-4. Create any file-based label the repository lacks (`gh label list --limit 1000 --json name`, compared ignoring case):
-   `gh label create <name>`. Never `--force`: it recolours a label the repository already has.
+4. Create any label of the set the repository lacks (`gh label list --limit 1000 --json name`, compared ignoring case):
+   `gh label create <name>`. Never `--force`: it recolours a label the repository already has. When `{repo}` is set,
+   the PR and the issue are in two repositories: do this once for the checkout's repository and once with
+   `{repo-flag}`.
 
 ## Phase 5: Create the PR
 
@@ -115,7 +95,7 @@ gh pr create \
   --head "story/{ticket_key}" \
   --title "<Type> {ref}: {title}" \
   --label "<comma-separated shared label set>" \
-  --body "Closes #{issue_number}
+  --body "Closes {issue-prefix}#{issue_number}
 
 ## Intent
 <the plan's Intent>
@@ -130,18 +110,19 @@ gh pr create \
 _Built with BMad via bmad-github_"
 ```
 
-`Closes #{issue_number}` makes the merge close the issue, which lets Story Sync (SY), or the `bmad-story-sync` CI
-workflow if installed, mark the ticket `done`.
+`Closes {issue-prefix}#{issue_number}` (`Closes #12`, or `Closes acme/planning#12` when the issues are in another
+repository) makes the merge close the issue, which lets Story Sync (SY), or the `bmad-story-sync` CI workflow if
+installed, mark the ticket `done`.
 
 Add the shared label set to the issue:
 ```
-gh issue edit {issue_number} --add-label "<comma-separated shared label set>"
+gh issue edit {issue_number} {repo-flag} --add-label "<comma-separated shared label set>"
 ```
 
 ## Phase 6: Move the Issue to Review
 
 ```
-gh issue edit {issue_number} --remove-label "{status-in-progress}" --add-label "{status-review}"
+gh issue edit {issue_number} {repo-flag} --remove-label "{status-backlog}" --remove-label "{status-in-progress}" --add-label "{status-review}"
 ```
 
 ## Phase 7: Report

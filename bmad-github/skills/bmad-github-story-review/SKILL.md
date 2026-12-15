@@ -19,28 +19,16 @@ the sole reviewer and merger of PRs — this is the quality gate.
 
 ## On Activation
 
-### Load Config
-
-1. `{project-root}` is the nearest folder containing `_bmad/`, from the working directory upward. In a linked git
-   worktree that has no `_bmad/`, use the main checkout: the parent of
-   `git rev-parse --path-format=absolute --git-common-dir`.
-2. `{tickets}` stands for `uv run "{project-root}/_bmad/method/scripts/tickets.py" --project-root "{project-root}"`.
-3. If `uv` is missing or `{project-root}/_bmad/method/scripts/tickets.py` does not exist, HALT:
-   ```
-   bmad-github 3 needs BMad v7 with the Method module, and uv. Install uv (https://docs.astral.sh/uv/), then run
-   `npx bmad-method` and `bmad setup`. For BMad v6.12, use bmad-github 2.x.
-   ```
+Invoke the `bmad-github-story-context` skill. It resolves `{context}` and, from the branch name, the ticket:
+`{ticket_key}`, `{ref}`, `{title}`, `{issue_number}` and `{plan_file}`.
 
 ---
 
 ## Pre-flight Checks
 
-1. **Find the ticket from the branch:** `git branch --show-current` must be `story/<ticket_key>`. Otherwise STOP and tell
-   the user this skill runs from a story worktree. `{ref}` is the branch suffix's leading `<epic id>.<entry id>`; for a
-   2.x branch `<N>-<M>-<slug>`, `<N>.<M>`; otherwise `<ticket_key>.md`, a backlog ticket's file.
-2. **Resolve the ticket:** `{tickets} find {ref}` gives `{title}`, `{issue_number}` (`tracker_id`) and `{plan_file}`
-   (`plan`).
-3. **A PR exists for this branch:**
+1. **A story worktree:** if `{context}` is not `worktree`, STOP and tell the user this skill runs from a story worktree
+   (branch `story/<ticket_key>`).
+2. **A PR exists for this branch:**
    ```
    gh pr view --json number,url,state
    ```

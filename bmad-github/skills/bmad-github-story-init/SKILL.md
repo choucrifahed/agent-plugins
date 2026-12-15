@@ -25,21 +25,8 @@ It is **idempotent**: safe to re-run whenever tickets were added.
 
 ## On Activation
 
-### Load Config
-
-1. `{project-root}` is the nearest folder containing `_bmad/`, from the working directory upward.
-2. Run:
-   ```
-   uv run "{project-root}/_bmad/scripts/resolve_config.py" --project-root "{project-root}" --key core.output_folder
-   ```
-   `{output_folder}` is `core.output_folder` with `{project-root}` replaced, default `{project-root}/_bmad-output`.
-3. `{tickets}` stands for `uv run "{project-root}/_bmad/method/scripts/tickets.py" --project-root "{project-root}"`.
-4. If the command fails, `uv` is missing, or `{project-root}/_bmad/method/scripts/tickets.py` does not exist, report the
-   output and HALT:
-   ```
-   bmad-github 3 needs BMad v7 with the Method module, and uv. Install uv (https://docs.astral.sh/uv/), then run
-   `npx bmad-method` and `bmad setup`. For BMad v6.12, use bmad-github 2.x.
-   ```
+Invoke the `bmad-github-story-context` skill, and tell it the store may not be set up yet. It resolves
+`{project-root}`, `{output_folder}`, `{tickets}`, `{store}` and `{repo-flag}`.
 
 ---
 
@@ -77,13 +64,12 @@ Run `{tickets} status`.
 
 ## Phase 2: Sofia's GitHub Store
 
-Read `{project-root}/_bmad/custom/ticketing-store-config.toml`.
-
-- **`[tickets] store = "github"`**: the store is set up. Continue.
-- **No file, or another store**: invoke the `bmad-agent-po` skill and ask it to **set up the ticket store: GitHub Issues
-  for this repository**, and to run the store's `setup` verb, which creates the type and status labels. Relay Sofia's
-  questions to the user; never answer them on the user's behalf. When she is done, read the file again. If the store is
-  still not `github`, HALT: bmad-github 3 needs it.
+- **`{store}` is `github`**: the store is set up. Continue.
+- **Anything else**: invoke the `bmad-agent-po` skill and ask it to **set up the ticket store: GitHub Issues for this
+  repository**, and to run the store's `setup` verb, which creates the type and status labels. Relay Sofia's questions
+  to the user; never answer them on the user's behalf. When she is done, invoke the `bmad-github-story-context` skill
+  again, without the exception this time: it HALTs if the store is still not `github`, and otherwise gives the store's
+  `{repo-flag}`.
 
 If another store held published tickets (Jira, Linear, ...), tell the user that switching stores does not move them, and
 ask whether to continue. HALT and wait for the answer.
@@ -102,18 +88,20 @@ to their tickets **before** Sofia publishes, or she would file every story a sec
 4. Invoke the `bmad-github-story-sync` skill and ask it to **adopt the bmad-github 2.x issues from `<map path>`**. It
    previews the adoption, waits for the user's approval, then links each 2.x story `<N>-<M>` to ticket `<N>.<M>`, swaps
    the 2.x `status:*` labels for the store's, mirrors status and assignees, and commits the ticket files.
-5. If it reports `unmatched` refs, show them: those stories have no ticket with that ref (renumbered or dropped in the
-   migration). Ask the user to match each by hand: `{tickets} find "<title words>"`, then set `tracker_id` and `remote`
-   on it by asking Sofia. Never create a new issue for them.
+5. If it reports `unmatched` entries, show each `ref` with its issue (`tracker_id`): those stories have no ticket with
+   that ref in the active initiative (renumbered or dropped in the migration). Their issues were left untouched. Ask the
+   user to match each by hand: `{tickets} find "<title words>"`, then set `tracker_id` and `remote` on it by asking
+   Sofia. Never create a new issue for them.
 6. **Retire 2.x leftovers.** Ask the user, one question for all three, which to do:
    - Delete the map: `git rm "<map path>"`, then `git commit -m "chore(bmad-github): retire the 2.x issue map"` and
      `git push`.
-   - Delete the 2.x status labels: `gh label delete <name> --yes` for `status:backlog`, `status:ready`,
-     `status:in-progress`, `status:review`, `status:done`. Check first that no open issue still uses them:
-     `gh issue list --state open --label <name> --json number`.
-   - Close the 2.x epic milestones (`Epic <N>: <title>`) whose issues are all closed:
-     `gh api repos/{owner}/{repo}/milestones --jq '.[] | select(.title | startswith("Epic ")) | {number, title, open_issues}'`,
-     then `gh api -X PATCH repos/{owner}/{repo}/milestones/<number> -f state=closed`. Sofia puts initiatives on
+   - Delete the 2.x status labels: `gh label delete <name> {repo-flag} --yes` for `status:backlog`,
+     `status:ready`, `status:in-progress`, `status:review`, `status:done`. Check first that no open issue still uses
+     them: `gh issue list {repo-flag} --state open --label <name> --json number`.
+   - Close the 2.x epic milestones (`Epic <N>: <title>`) whose issues are all closed. `<issues-repo>` is the store's
+     `OWNER/REPO` when it sets one, else the checkout's (`gh repo view --json nameWithOwner --jq .nameWithOwner`):
+     `gh api "repos/<issues-repo>/milestones" --jq '.[] | select(.title | startswith("Epic ")) | {number, title, open_issues}'`,
+     then `gh api -X PATCH "repos/<issues-repo>/milestones/<number>" -f state=closed`. Sofia puts initiatives on
      milestones; epics are now parent issues.
 
    HALT and wait for the answer, then do only what the user approved.
