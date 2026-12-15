@@ -5,16 +5,23 @@
  *
  * Usage:
  *   node sync-github-status.mjs [--dry-run] [--accept-closed <n,n>] [--adopt-v2 <github-issue-map.json>]
+ *   node sync-github-status.mjs --issue <n> [--event-repo <owner/repo>]
  *
  * Run from the project root (the main checkout's folder holding `_bmad/`). Prints one JSON report on
- * stdout; progress goes to stderr.
+ * stdout; progress goes to stderr. `changed_files` lists the ticket files it wrote: commit those and
+ * nothing else.
  *
  * For every ticket that carries a `tracker_id`, reads its issue and writes `tracker_status` and
  * `assignee` back into the tree with `tickets.py mirror`, the same way Sofia's Tracker sync does:
  *   - open issue: its status label (`review` > `in-progress` > `backlog`)
  *   - closed as completed: `done`, only when a merged PR closed it (or `--accept-closed` names it)
  *   - closed as not planned or duplicate: `dropped`
- * Closed issues lose their status labels (Sofia's convention for done and dropped).
+ * Closed issues lose their status labels (Sofia's convention for done and dropped), and so does any
+ * other closed issue: agents label issues that are not tickets too.
+ *
+ * `--issue` syncs one issue and nothing else: the `bmad-story-sync` GitHub Actions workflow runs it
+ * when an issue closes. `--event-repo` names the repository the event came from; when the store keeps
+ * its issues in another repository, the issue is not a ticket's and the run is skipped.
  *
  * `--adopt-v2` first links the issues bmad-github 2.x created to the migrated tickets: map key
  * `N-M` is ticket ref `N.M` (`bmad migrate method` keeps v6 epic and story numbers as ids). It
@@ -26,7 +33,7 @@
 
 import { execFileSync } from 'node:child_process';
 import { existsSync, readdirSync, readFileSync, statSync } from 'node:fs';
-import { basename, isAbsolute, join, resolve } from 'node:path';
+import { basename, isAbsolute, join, relative, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 
 // --- Store config -------------------------------------------------------
@@ -38,57 +45,41 @@ const DEFAULT_STATUS_LABELS = {
 };
 const DEFAULT_STORY_TYPE_LABEL = 'story';
 
-/** Strip a TOML basic or literal string's quotes; return null for anything else. */
-function tomlString(raw) {
-  const value = raw.trim();
-  const match = value.match(/^"((?:[^"\\]|\\.)*)"|^'([^']*)'/);
-  if (!match) return null;
-  return match[1] !== undefined ? match[1].replace(/\\(["\\])/g, '$1') : match[2];
+/**
+ * The keys this script needs from BMad's store config (`_bmad/custom/ticketing-store-config.toml`),
+ * already parsed: `[tickets]` `store` and `repo`, `[tickets.status]` and `[tickets.types]` `story`.
+ * No file means BMad's repo store.
+ */
+function storeConfigFrom(toml) {
+  const tickets = toml?.tickets ?? {};
+  const text = (value) => (typeof value === 'string' ? value.trim() : '');
+  const statusLabels = { ...DEFAULT_STATUS_LABELS };
+  for (const state of Object.keys(statusLabels)) {
+    statusLabels[state] = text(tickets.status?.[state]) || statusLabels[state];
+  }
+  return {
+    store: text(tickets.store) || 'repo',
+    repo: text(tickets.repo),
+    statusLabels,
+    storyTypeLabel: text(tickets.types?.story) || DEFAULT_STORY_TYPE_LABEL,
+  };
 }
 
-/**
- * Read the keys this script needs from `_bmad/custom/ticketing-store-config.toml`: `[tickets]`
- * `store` and `repo`, `[tickets.status]` and `[tickets.types]` `story`. Only flat `key = "string"`
- * lines are read: that is all these keys ever hold. A missing file means BMad's repo store.
- */
-function parseStoreConfig(content) {
-  const config = {
-    store: 'repo',
-    repo: '',
-    statusLabels: { ...DEFAULT_STATUS_LABELS },
-    storyTypeLabel: DEFAULT_STORY_TYPE_LABEL,
-  };
-  if (!content) return config;
-  let section = '';
-  let multiline = false;
-  for (const line of content.replaceAll('\r\n', '\n').split('\n')) {
-    // Skip multi-line strings (`access`, `fields`, verbs): their lines are prose, not keys.
-    if (multiline) {
-      if (/("""|''')/.test(line)) multiline = false;
-      continue;
-    }
-    const header = line.match(/^\s*\[([^\]]+)\]\s*(?:#.*)?$/);
-    if (header) {
-      section = header[1].trim();
-      continue;
-    }
-    const kv = line.match(/^\s*("?[A-Za-z0-9_-]+"?)\s*=\s*(.*)$/);
-    if (!kv) continue;
-    if (/^("""|''')/.test(kv[2].trim()) && !/^("""|''').*\1/.test(kv[2].trim())) {
-      multiline = true;
-      continue;
-    }
-    const key = kv[1].replaceAll('"', '');
-    const value = tomlString(kv[2]);
-    if (value === null) continue;
-    if (section === 'tickets' && key === 'store') config.store = value || 'repo';
-    if (section === 'tickets' && key === 'repo') config.repo = value;
-    if (section === 'tickets.status' && key in DEFAULT_STATUS_LABELS && value) {
-      config.statusLabels[key] = value;
-    }
-    if (section === 'tickets.types' && key === 'story' && value) config.storyTypeLabel = value;
-  }
-  return config;
+/** `[HOST/]OWNER/REPO` as its parts, or null. */
+function parseRepo(repo) {
+  const parts = String(repo ?? '')
+    .trim()
+    .split('/');
+  if (parts.length < 2 || parts.length > 3 || parts.some((part) => !part)) return null;
+  const [name, owner, host = ''] = parts.reverse();
+  return { host, owner, name };
+}
+
+/** Whether two `[HOST/]OWNER/REPO` values name the same repository. */
+function sameRepo(a, b) {
+  const [x, y] = [parseRepo(a), parseRepo(b)];
+  const key = (r) => `${r.owner}/${r.name}`.toLowerCase();
+  return Boolean(x && y) && key(x) === key(y);
 }
 
 // --- Ticket tree --------------------------------------------------------
@@ -134,6 +125,36 @@ function listContainers(outputFolder) {
   return out;
 }
 
+/** Where `tickets.py` keeps a folder's leaf files: `tickets/` in a container, the folder itself in the backlog. */
+function ticketsDir(dir) {
+  const isContainerDir =
+    existsSync(join(dir, `${basename(dir)}.md`)) || existsSync(join(dir, 'tickets'));
+  return isContainerDir ? join(dir, 'tickets') : dir;
+}
+
+/**
+ * A ticket's leaf file. `epic` is the folder name `tickets.py status` reports for the ticket: an epic
+ * of `container`, or `container` itself.
+ */
+function ticketFilePath(container, epic, file) {
+  const home = epic && epic !== basename(container) ? join(ticketsDir(container), epic) : container;
+  return join(ticketsDir(home), file);
+}
+
+/**
+ * Glob patterns for a ticket's story branch: `story/<ref>-<slug>` (and bmad-github 2.x's
+ * `story/<N>-<M>-<slug>`), or `story/<file stem>` for a ticket that is named by its file. A ref can
+ * repeat across initiatives, so a match is a candidate, not proof: check the branch's PR merged.
+ */
+function branchPatterns(ticket) {
+  const stem = ticket.file ? ticket.file.replace(/\.md$/, '') : null;
+  const namedByFile =
+    basename(ticket.container) === 'backlog' || !ticket.ref || ticket.ref === ticket.file;
+  if (namedByFile) return stem ? [`story/${stem}`] : [];
+  const v2 = String(ticket.ref).match(/^(\d+)\.(\d+[a-z]?)$/i);
+  return [`story/${ticket.ref}-*`, ...(v2 ? [`story/${v2[1]}-${v2[2]}-*`] : [])];
+}
+
 // --- GitHub state -> tracker_status --------------------------------------
 
 /** The ticket state an issue shows, per Sofia's GitHub store: status labels, closed states. */
@@ -161,8 +182,9 @@ function statusLabelsOn(issue, statusLabels = DEFAULT_STATUS_LABELS) {
  * @param issues Map of issue number -> `gh issue` JSON (number, state, stateReason, labels, assignees)
  * @param options.mergedPrFor (issueNumber) => PR number or null; called only for new closes
  * @param options.accepted issue numbers the user accepted as done without a merged PR
+ * @param options.only when set, the only issue numbers to sync; every ticket still counts for epics
  */
-function planSync(tickets, issues, { statusLabels, mergedPrFor, accepted = new Set() }) {
+function planSync(tickets, issues, { statusLabels, mergedPrFor, accepted = new Set(), only }) {
   const mirror = new Map(); // container -> mirror items
   const labelRemovals = []; // { number, labels }
   const synced = [];
@@ -173,7 +195,7 @@ function planSync(tickets, issues, { statusLabels, mergedPrFor, accepted = new S
   for (const t of tickets) {
     finalState.set(t, t.state);
     const id = String(t.tracker_id ?? '').trim();
-    if (!/^\d+$/.test(id)) continue;
+    if (!/^\d+$/.test(id) || (only && !only.has(Number(id)))) continue;
     const issue = issues.get(Number(id));
     if (!issue) {
       missing.push({ ref: t.ref, title: t.title, tracker_id: id });
@@ -216,10 +238,19 @@ function planSync(tickets, issues, { statusLabels, mergedPrFor, accepted = new S
     }
   }
 
+  // Closed issues that are not tickets: agents label those too, and nothing else clears the label.
+  const owned = new Set(tickets.map((t) => Number(t.tracker_id)).filter((n) => n > 0));
+  for (const issue of issues.values()) {
+    if (issue.state !== 'CLOSED' || owned.has(issue.number)) continue;
+    const stale = statusLabelsOn(issue, statusLabels);
+    if (stale.length > 0) labelRemovals.push({ number: issue.number, labels: stale });
+  }
+
   // Epics that this sync finished: every ticket done or dropped, at least one just done.
+  // `epic` is the ticket's folder: the backlog and an initiative's own tickets are not an epic.
   const byEpic = new Map();
   for (const t of tickets) {
-    if (!t.epic) continue;
+    if (!/^epic-/.test(t.epic ?? '')) continue;
     const key = `${t.container}\u0000${t.epic}`;
     if (!byEpic.has(key)) byEpic.set(key, []);
     byEpic.get(key).push(t);
@@ -235,8 +266,15 @@ function planSync(tickets, issues, { statusLabels, mergedPrFor, accepted = new S
     }
   }
 
-  const doneRefs = tickets.filter((t) => finalState.get(t) === 'done').map((t) => t.ref);
-  return { mirror, labelRemovals, synced, needsDecision, missing, epicsComplete, doneRefs };
+  const doneTickets = tickets
+    .filter((t) => finalState.get(t) === 'done')
+    .map((t) => ({
+      container: basename(t.container),
+      ref: t.ref,
+      title: t.title,
+      branches: branchPatterns(t),
+    }));
+  return { mirror, labelRemovals, synced, needsDecision, missing, epicsComplete, doneTickets };
 }
 
 // --- Adopting bmad-github 2.x issues ------------------------------------
@@ -255,9 +293,16 @@ const V2_STATUS_TO_STATE = {
   'status:done': null,
 };
 
-/** Mirror items linking each 2.x issue to its ticket, plus the keys that are not valid refs. */
-function planAdoption(issueMap) {
+/**
+ * Mirror items linking each 2.x issue to its ticket. A ref no ticket has is `unmatched` and is never
+ * sent: `tickets.py mirror` would fall back to a ticket whose title holds the ref ("Upgrade to TLS
+ * 1.2"). Keys that are not valid refs are `invalid`.
+ *
+ * @param knownRefs the refs `tickets.py status` lists for the initiative the stories migrated into
+ */
+function planAdoption(issueMap, knownRefs) {
   const items = [];
+  const unmatched = [];
   const invalid = [];
   for (const [key, entry] of Object.entries(issueMap)) {
     const ref = v2KeyToRef(key);
@@ -266,9 +311,13 @@ function planAdoption(issueMap) {
       invalid.push(key);
       continue;
     }
+    if (!knownRefs.has(ref)) {
+      unmatched.push({ ref, tracker_id: String(number) });
+      continue;
+    }
     items.push({ ref, tracker_id: String(number), ...(entry.url ? { remote: entry.url } : {}) });
   }
-  return { items, invalid };
+  return { items, unmatched, invalid };
 }
 
 /** The label edit that moves one 2.x issue onto Sofia's labels, or null when there is nothing to do. */
@@ -301,9 +350,24 @@ function log(message) {
   process.stderr.write(`${message}\n`);
 }
 
+function intArg(flag) {
+  const raw = argValue(flag);
+  if (raw === undefined) return null;
+  const n = Number(raw);
+  if (!Number.isInteger(n) || n <= 0)
+    throw new Error(`${flag} takes an issue number, not "${raw}"`);
+  return n;
+}
+
 function run(cmd, args, { input, ignoreError = false } = {}) {
   try {
-    return execFileSync(cmd, args, { encoding: 'utf-8', input, stdio: ['pipe', 'pipe', 'pipe'] });
+    return execFileSync(cmd, args, {
+      encoding: 'utf-8',
+      input,
+      stdio: ['pipe', 'pipe', 'pipe'],
+      // The default (1 MiB) is less than `gh issue list` prints for a few thousand issues.
+      maxBuffer: 64 * 1024 * 1024,
+    });
   } catch (err) {
     if (err.code === 'ENOENT') {
       const hint = cmd === 'uv' ? 'https://docs.astral.sh/uv/' : 'https://cli.github.com/';
@@ -322,6 +386,40 @@ function parseJson(text, what) {
   }
 }
 
+/**
+ * Prints the `[tickets]` table the way BMad reads it. A project can sit in a workspace: a parent
+ * folder with its own `_bmad/` that several repositories share. BMad then reads the workspace's
+ * `ticketing-store-config.toml` first and the project's over it, key by key. BMad's own
+ * `find_bmad_roots` names the folders, so this never guesses where a workspace is.
+ */
+const STORE_CONFIG_PY = `
+import json, sys, tomllib
+from pathlib import Path
+
+sys.dont_write_bytecode = True
+root = Path(sys.argv[1])
+sys.path.insert(0, str(root / "_bmad" / "scripts"))
+from config_utils import find_bmad_roots
+
+
+def merge(base, over):
+    out = dict(base)
+    for key, value in over.items():
+        both = isinstance(value, dict) and isinstance(out.get(key), dict)
+        out[key] = merge(out[key], value) if both else value
+    return out
+
+
+tickets = {}
+for folder in find_bmad_roots(root) or (root,):
+    path = folder / "_bmad" / "custom" / "ticketing-store-config.toml"
+    if path.is_file():
+        table = tomllib.loads(path.read_text(encoding="utf-8-sig")).get("tickets", {})
+        if isinstance(table, dict):
+            tickets = merge(tickets, table)
+print(json.dumps({"tickets": tickets}, default=str))
+`;
+
 function createBmad(root) {
   const resolver = join(root, '_bmad/scripts/resolve_config.py');
   const tickets = join(root, '_bmad/method/scripts/tickets.py');
@@ -336,6 +434,10 @@ function createBmad(root) {
       );
     }
   }
+  const call = (args, input) => {
+    const out = run('uv', ['run', tickets, '--project-root', root, ...args], { input });
+    return parseJson(out, `tickets.py ${args[0]}`);
+  };
   return {
     outputFolder() {
       const out = run('uv', [
@@ -351,9 +453,33 @@ function createBmad(root) {
       const path = String(value).replaceAll('{project-root}', root);
       return isAbsolute(path) ? path : join(root, path);
     },
-    tickets(args, input) {
-      const out = run('uv', ['run', tickets, '--project-root', root, ...args], { input });
-      return parseJson(out, `tickets.py ${args[0]}`);
+    /** The store config, parsed by Python's `tomllib` (uv provisions Python, as for BMad). */
+    storeConfig() {
+      const python = ['run', '--no-project', '--python', '>=3.11', 'python'];
+      const out = run('uv', [...python, '-c', STORE_CONFIG_PY, root]);
+      return storeConfigFrom(parseJson(out, 'ticketing-store-config.toml'));
+    },
+    /** `tickets.py status`: one folder's tickets, or the active initiative's with no folder. */
+    status(container) {
+      return call(['status', ...(container ? [container] : [])]);
+    },
+    /**
+     * `tickets.py mirror` on one folder. Returns the leaf files it wrote; `rows` are that folder's
+     * `status` tickets, which say where each ticket's file is.
+     */
+    mirror(container, rows, items) {
+      const result = call(['mirror', container], JSON.stringify(items));
+      const epicOf = new Map(rows.map((t) => [t.ref, t.epic]));
+      const files = [];
+      for (const m of result.mirrored ?? []) {
+        const path = ticketFilePath(container, epicOf.get(m.ref), m.file);
+        if (existsSync(path)) files.push(path);
+        else
+          log(
+            `Warning: ticket ${m.ref} was mirrored, but ${path} does not exist; commit it by hand.`,
+          );
+      }
+      return files;
     },
   };
 }
@@ -362,30 +488,43 @@ function createGitHub(repo) {
   const repoArgs = repo ? ['-R', repo] : [];
   const gh = (args, opts) => run('gh', args, opts);
   const fields = 'number,state,stateReason,labels,assignees';
+  let listed = null;
+  let target = null;
   return {
+    /** The repository's issues by number (the newest 5000), fetched once. */
     issues() {
-      const list = parseJson(
-        gh(['issue', 'list', ...repoArgs, '--state', 'all', '--limit', '5000', '--json', fields]),
-        'gh issue list',
+      listed ??= new Map(
+        parseJson(
+          gh(['issue', 'list', ...repoArgs, '--state', 'all', '--limit', '5000', '--json', fields]),
+          'gh issue list',
+        ).map((i) => [i.number, i]),
       );
-      return new Map(list.map((i) => [i.number, i]));
+      return listed;
     },
+    /** One issue, from the list when it was fetched; null when the issue does not exist. */
     issue(number) {
+      if (listed?.has(number)) return listed.get(number);
       const out = gh(['issue', 'view', String(number), ...repoArgs, '--json', fields], {
         ignoreError: true,
       });
       return out ? parseJson(out, 'gh issue view') : null;
     },
     mergedPrFor(number) {
+      target ??=
+        parseRepo(repo) ??
+        (({ owner, name }) => ({ host: '', owner: owner.login, name }))(
+          parseJson(gh(['repo', 'view', '--json', 'owner,name']), 'gh repo view'),
+        );
       // The issue timeline, not search: the search index lags freshly merged PRs.
-      const [owner, name] = repo ? repo.split('/') : ['{owner}', '{repo}'];
+      // `-f` for the names: `-F` would send an all-digit name ("2048") as a number.
       const out = gh([
         'api',
         'graphql',
-        '-F',
-        `owner=${owner}`,
-        '-F',
-        `repo=${name}`,
+        ...(target.host ? ['--hostname', target.host] : []),
+        '-f',
+        `owner=${target.owner}`,
+        '-f',
+        `repo=${target.name}`,
         '-F',
         `num=${number}`,
         '-f',
@@ -417,43 +556,66 @@ function createGitHub(repo) {
   };
 }
 
-function adopt(bmad, github, config, mapPath, report) {
+/**
+ * Link the 2.x issues to the active initiative's tickets (`bmad migrate method` puts every migrated
+ * v6 story there) and move their labels. A dry run plans the same links and label moves from the
+ * tree and writes nothing.
+ *
+ * @returns the active initiative's folder, the mirror items, the label edits, and the files written
+ */
+function adopt(bmad, github, config, mapPath, containers, report) {
   const issueMap = parseJson(readFileSync(mapPath, 'utf-8'), mapPath);
-  const { items, invalid } = planAdoption(issueMap);
-  report.adopted = { map: mapPath, linked: [], unmatched: [], invalid, labels_moved: 0 };
-  if (items.length === 0) return [];
-
-  // The active initiative: `bmad migrate method` puts every migrated v6 story there.
-  if (DRY_RUN) {
-    log(`[dry-run] tickets.py mirror (${items.length} 2.x issues by ref)`);
-    report.adopted.linked = items.map((i) => ({ ref: i.ref, tracker_id: i.tracker_id }));
-  } else {
-    const result = bmad.tickets(['mirror'], JSON.stringify(items));
-    report.adopted.linked = result.mirrored.map((m) => ({ ref: m.ref, file: m.file }));
-    report.adopted.unmatched = result.unmatched;
+  const active = bmad.status();
+  if (!Array.isArray(active.tickets)) {
+    throw new Error(
+      `The active initiative (${active.folder}) holds initiatives, not tickets.\n` +
+        '  Set core.active_initiative to the initiative the 2.x stories were migrated into.',
+    );
   }
+  const folders = containers.filter((c) => basename(c) === active.folder);
+  if (folders.length !== 1) {
+    throw new Error(
+      `Cannot tell which folder the active initiative "${active.folder}" is: ` +
+        `${folders.length} ticket folders have that name.`,
+    );
+  }
+  const [folder] = folders;
 
-  const unmatched = new Set(report.adopted.unmatched.map((u) => String(u.ref)));
-  const edits = [];
+  const refs = new Set(active.tickets.map((t) => t.ref));
+  const { items, unmatched, invalid } = planAdoption(issueMap, refs);
+  report.adopted = {
+    map: mapPath,
+    initiative: active.folder,
+    linked: items.map(({ ref, tracker_id }) => ({ ref, tracker_id })),
+    unmatched,
+    invalid,
+    labels_moved: 0,
+  };
+  const adoption = { folder, items, edits: [], files: [] };
+  if (items.length === 0) return adoption;
+
+  if (DRY_RUN) log(`[dry-run] tickets.py mirror (${items.length} 2.x issues by ref)`);
+  else adoption.files = bmad.mirror(folder, active.tickets, items);
+
+  github.issues();
   for (const item of items) {
-    if (unmatched.has(item.ref)) continue;
-    const issue = github.issue(item.tracker_id);
+    const issue = github.issue(Number(item.tracker_id));
     const edit = issue && planV2Labels(issue, config);
-    if (edit) edits.push(edit);
+    if (edit) adoption.edits.push(edit);
   }
+  const { edits } = adoption;
   report.adopted.labels_moved = edits.length;
-  if (edits.length === 0) return [];
   if (DRY_RUN) {
     for (const e of edits)
       log(`[dry-run] #${e.number}: +${e.add.join(',')} -${e.remove.join(',')}`);
-  } else {
+  } else if (edits.length > 0) {
     github.ensureLabels([...new Set(edits.flatMap((e) => e.add))]);
     for (const e of edits) github.editLabels(e.number, e);
   }
-  return edits;
+  return adoption;
 }
 
-/** An issue as it reads after a label edit: lets a dry run show what the real run would sync. */
+/** An issue as it reads after a label edit, without fetching it again. */
 function withLabelEdit(issue, { add = [], remove = [] }) {
   const removed = new Set(remove.map((n) => n.toLowerCase()));
   const kept = (issue.labels ?? []).filter((l) => !removed.has(l.name.toLowerCase()));
@@ -462,16 +624,32 @@ function withLabelEdit(issue, { add = [], remove = [] }) {
 
 function main() {
   const root = process.cwd();
-  const storePath = join(root, '_bmad/custom/ticketing-store-config.toml');
-  const config = parseStoreConfig(existsSync(storePath) ? readFileSync(storePath, 'utf-8') : '');
+  const single = intArg('--issue');
+  const mapPath = argValue('--adopt-v2');
+  if (single && mapPath) throw new Error('--issue cannot be combined with --adopt-v2');
+
+  const bmad = createBmad(root);
+  const config = bmad.storeConfig();
+  const report = { dry_run: DRY_RUN, store: config.store };
+  const skip = (reason) => {
+    process.stdout.write(
+      `${JSON.stringify({ ...report, issue: single, skipped: reason }, null, 2)}\n`,
+    );
+  };
   if (config.store !== 'github') {
+    const reason = `BMad's ticketing store is "${config.store}", not "github".`;
+    if (single) return skip(`${reason} Nothing to sync.`);
     throw new Error(
-      `BMad's ticketing store is "${config.store}", not "github".\n` +
-        "  bmad-github 3 builds on Sofia's GitHub store: run Story Init (SI) to set it up.",
+      `${reason}\n  bmad-github 3 builds on Sofia's GitHub store: run Story Init (SI) to set it up.`,
+    );
+  }
+  const eventRepo = argValue('--event-repo');
+  if (single && eventRepo && config.repo && !sameRepo(config.repo, eventRepo)) {
+    return skip(
+      `The ticket store's issues are in ${config.repo}, so issue #${single} of ${eventRepo} is not a ticket's.`,
     );
   }
 
-  const bmad = createBmad(root);
   const github = createGitHub(config.repo);
   const accepted = new Set(
     (argValue('--accept-closed') ?? '')
@@ -479,49 +657,48 @@ function main() {
       .map((n) => Number(n.trim()))
       .filter((n) => n > 0),
   );
-  const report = { dry_run: DRY_RUN, store: config.store };
-
-  const mapPath = argValue('--adopt-v2');
-  const labelEdits = mapPath ? adopt(bmad, github, config, resolve(mapPath), report) : [];
 
   const outputFolder = bmad.outputFolder();
   const containers = listContainers(outputFolder);
-  const tickets = [];
-  for (const container of containers) {
-    const status = bmad.tickets(['status', container]);
-    for (const t of status.tickets ?? []) tickets.push({ ...t, container });
-  }
+  const adoption = mapPath
+    ? adopt(bmad, github, config, resolve(mapPath), containers, report)
+    : null;
+  const files = new Set(adoption?.files);
+
+  const rows = new Map(containers.map((c) => [c, bmad.status(c).tickets ?? []]));
+  const tickets = [...rows].flatMap(([container, list]) => list.map((t) => ({ ...t, container })));
   // In a dry-run adoption the tree has no tracker_id yet: show what the real run would read.
-  if (DRY_RUN && report.adopted) {
-    const byRef = new Map(report.adopted.linked.map((l) => [l.ref, l.tracker_id]));
-    for (const t of tickets) if (!t.tracker_id && byRef.has(t.ref)) t.tracker_id = byRef.get(t.ref);
+  if (DRY_RUN && adoption) {
+    const byRef = new Map(adoption.items.map((i) => [i.ref, i.tracker_id]));
+    for (const t of tickets) {
+      if (t.container === adoption.folder && byRef.has(t.ref)) t.tracker_id = byRef.get(t.ref);
+    }
   }
 
-  const issues = github.issues();
-  for (const t of tickets) {
-    const n = Number(t.tracker_id);
-    if (n > 0 && !issues.has(n)) {
-      const issue = github.issue(n);
-      if (issue) issues.set(n, issue);
-    }
+  // A full sync lists every issue: that also shows the closed ones that are not tickets.
+  const issues = single ? new Map() : github.issues();
+  const wanted = single ? [single] : tickets.map((t) => Number(t.tracker_id)).filter((n) => n > 0);
+  for (const n of wanted) {
+    const issue = issues.get(n) ?? github.issue(n);
+    if (issue) issues.set(n, issue);
   }
-  if (DRY_RUN) {
-    for (const edit of labelEdits) {
-      if (issues.has(edit.number))
-        issues.set(edit.number, withLabelEdit(issues.get(edit.number), edit));
-    }
+  // The issues were read before the adoption's label moves: read them as they are (or would be) now.
+  for (const edit of adoption?.edits ?? []) {
+    if (issues.has(edit.number))
+      issues.set(edit.number, withLabelEdit(issues.get(edit.number), edit));
   }
 
   const plan = planSync(tickets, issues, {
     statusLabels: config.statusLabels,
     mergedPrFor: (n) => github.mergedPrFor(n),
     accepted,
+    only: single ? new Set([single]) : undefined,
   });
 
   for (const [container, items] of plan.mirror) {
     if (DRY_RUN)
       log(`[dry-run] tickets.py mirror ${basename(container)}: ${JSON.stringify(items)}`);
-    else bmad.tickets(['mirror', container], JSON.stringify(items));
+    else for (const file of bmad.mirror(container, rows.get(container), items)) files.add(file);
   }
   for (const { number, labels } of plan.labelRemovals) {
     if (DRY_RUN) log(`[dry-run] #${number}: -${labels.join(',')}`);
@@ -529,6 +706,7 @@ function main() {
   }
 
   Object.assign(report, {
+    ...(single ? { issue: single } : {}),
     output_folder: outputFolder,
     containers: containers.map((c) => basename(c)),
     synced: plan.synced,
@@ -536,7 +714,11 @@ function main() {
     missing_issues: plan.missing,
     labels_cleaned: plan.labelRemovals.map((r) => r.number),
     epics_complete: plan.epicsComplete,
-    done_refs: plan.doneRefs,
+    done_tickets: plan.doneTickets,
+    // Relative to the project root, so `git add` takes them as they are.
+    changed_files: [...files].map((f) =>
+      relative(root, f).startsWith('..') ? f : relative(root, f),
+    ),
   });
   process.stdout.write(`${JSON.stringify(report, null, 2)}\n`);
 }
@@ -552,13 +734,17 @@ if (process.argv[1] && resolve(process.argv[1]) === fileURLToPath(import.meta.ur
 }
 
 export {
+  branchPatterns,
   DEFAULT_STATUS_LABELS,
   listContainers,
-  parseStoreConfig,
+  parseRepo,
   planAdoption,
   planSync,
   planV2Labels,
+  sameRepo,
   statusLabelsOn,
+  storeConfigFrom,
+  ticketFilePath,
   trackerStatusFor,
   v2KeyToRef,
   withLabelEdit,

@@ -30,10 +30,11 @@ jobs:
       - uses: actions/checkout@v7
         with:
           repository: bmad-code-org/BMAD-METHOD
-          ref: v7.2.1
+          # Pinned to a commit: the job runs this repository's scripts, and a tag can be moved.
+          ref: 5b9138e610fb5f9d16e302b4be3f5f031f440864 # v7.2.1
           path: .bmad-method
 
-      - uses: astral-sh/setup-uv@v10.3.3
+      - uses: astral-sh/setup-uv@68559e99cc807c1eb7e9238fd43a15bba460eec2 # v10.3.3
 
       - name: Validate the BMad module and skills
         run: |

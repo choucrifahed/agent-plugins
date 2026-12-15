@@ -104,6 +104,75 @@ describe('no file is duplicated across skills', () => {
   });
 });
 
+describe('shared steps live in one skill', () => {
+  const CONTEXT = 'bmad-github-story-context';
+  const skillText = (skill) => readFileSync(join(SKILLS_ROOT, skill, 'SKILL.md'), 'utf-8');
+
+  it('only the context skill resolves BMad config and reads the store config', () => {
+    for (const skill of memberDirs.filter((name) => name !== CONTEXT)) {
+      expect(skillText(skill), skill).not.toMatch(/uv run .*resolve_config\.py/);
+      expect(skillText(skill), skill).not.toContain('needs BMad v7 with the Method module');
+      expect(skillText(skill), skill).not.toContain('[tickets] store');
+    }
+  });
+
+  it('only the context skill reads a ticket from a story branch name', () => {
+    for (const skill of memberDirs.filter((name) => name !== CONTEXT)) {
+      expect(skillText(skill), skill).not.toContain('<N>.<M>`, then');
+      expect(skillText(skill), skill).not.toMatch(/2\.x branch\s+`<N>-<M>-<slug>`/);
+    }
+  });
+
+  it('the CI workflow only runs the script Story Sync installs beside it', () => {
+    const sync = join(SKILLS_ROOT, 'bmad-github-story-sync');
+    const workflow = readFileSync(join(sync, 'assets/bmad-story-sync.yml'), 'utf-8');
+    const installed = '.github/scripts/bmad-story-sync.mjs';
+    expect(workflow).toContain(`node ${installed}`);
+    expect(skillText('bmad-github-story-sync')).toContain(
+      `cp "{skill-root}/scripts/sync-github-status.mjs" ${installed}`,
+    );
+    // The sync logic stays in the script: the workflow never calls BMad or the GitHub API itself.
+    expect(workflow).not.toMatch(/tickets\.py|resolve_config\.py|gh (api|issue|pr) /);
+  });
+});
+
+describe('workflows pin third-party code to a commit', () => {
+  const SHA = /^[0-9a-f]{40}$/;
+  const workflows = {
+    ci: readFileSync(join(REPO_ROOT, '.github/workflows/ci.yml'), 'utf-8'),
+    template: readFileSync(
+      join(SKILLS_ROOT, 'bmad-github-story-sync/assets/bmad-story-sync.yml'),
+      'utf-8',
+    ),
+  };
+  /** `uses: owner/repo@ref` entries that are not GitHub's own actions, as `[action, ref]`. */
+  const thirdParty = (text) =>
+    [...text.matchAll(/^\s*-?\s*uses:\s*([^@\s]+)@(\S+)/gm)]
+      .map(([, action, ref]) => [action, ref])
+      .filter(([action]) => !/^(actions|github)\//.test(action));
+
+  it.each(Object.keys(workflows))(
+    '%s: every third-party action is pinned to a full SHA',
+    (name) => {
+      const actions = thirdParty(workflows[name]);
+      expect(actions.length).toBeGreaterThan(0);
+      for (const [action, ref] of actions) expect(ref, action).toMatch(SHA);
+    },
+  );
+
+  it('ci: the BMad checkout is pinned to a full SHA', () => {
+    const ref = workflows.ci.match(
+      /repository: bmad-code-org\/BMAD-METHOD\n(?:\s*#.*\n)*\s*ref: (\S+)/,
+    );
+    expect(ref?.[1]).toMatch(SHA);
+  });
+
+  it('the template and this repository pin the same setup-uv commit', () => {
+    const pin = (text) => thirdParty(text).find(([action]) => action === 'astral-sh/setup-uv')?.[1];
+    expect(pin(workflows.template)).toBe(pin(workflows.ci));
+  });
+});
+
 describe('BMad v7 module record (bmod.toml)', () => {
   const record = readToml(RECORD, 'bmod.toml');
   const source = tomlString(record, 'bmod', 'update_source');

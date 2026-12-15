@@ -1,0 +1,4 @@
+# No [skill.help]: the other bmad-github skills invoke this one, and `bmad` never recommends it.
+[skill]
+bmod = "bmod-bmad-github"
+source = "github:choucrifahed/agent-plugins/bmad-github/skills"

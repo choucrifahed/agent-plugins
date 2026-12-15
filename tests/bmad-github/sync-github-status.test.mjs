@@ -3,13 +3,17 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import {
+  branchPatterns,
   DEFAULT_STATUS_LABELS,
   listContainers,
-  parseStoreConfig,
+  parseRepo,
   planAdoption,
   planSync,
   planV2Labels,
+  sameRepo,
   statusLabelsOn,
+  storeConfigFrom,
+  ticketFilePath,
   trackerStatusFor,
   v2KeyToRef,
   withLabelEdit,
@@ -25,12 +29,12 @@ const closedIssue = (number, stateReason = 'COMPLETED', ...names) => ({
 });
 
 // ---------------------------------------------------------------------------
-// parseStoreConfig
+// storeConfigFrom / parseRepo / sameRepo
 // ---------------------------------------------------------------------------
 
-describe('parseStoreConfig', () => {
+describe('storeConfigFrom', () => {
   it('defaults to the repo store and Sofia status labels when there is no file', () => {
-    expect(parseStoreConfig('')).toEqual({
+    expect(storeConfigFrom({})).toEqual({
       store: 'repo',
       repo: '',
       statusLabels: DEFAULT_STATUS_LABELS,
@@ -39,48 +43,57 @@ describe('parseStoreConfig', () => {
   });
 
   it('reads store and repo from [tickets]', () => {
-    const config = parseStoreConfig('[tickets]\nstore = "github"\nrepo = "acme/shop"\n');
+    const config = storeConfigFrom({ tickets: { store: 'github', repo: 'acme/shop' } });
     expect(config.store).toBe('github');
     expect(config.repo).toBe('acme/shop');
   });
 
-  it('reads literal strings and ignores trailing comments', () => {
-    const config = parseStoreConfig("[tickets]\nstore = 'github' # the tracker\n");
-    expect(config.store).toBe('github');
-  });
-
   it('overrides status labels from [tickets.status], keeping the rest', () => {
-    const config = parseStoreConfig(
-      '[tickets]\nstore = "github"\n\n[tickets.status]\nreview = "status: review"\n',
-    );
+    const config = storeConfigFrom({ tickets: { status: { review: 'status: review' } } });
     expect(config.statusLabels).toEqual({ ...DEFAULT_STATUS_LABELS, review: 'status: review' });
   });
 
-  it('reads a quoted key such as "in-progress"', () => {
-    const config = parseStoreConfig('[tickets.status]\n"in-progress" = "doing"\n');
-    expect(config.statusLabels['in-progress']).toBe('doing');
-  });
-
   it('ignores done and dropped, which are closed states rather than labels', () => {
-    const config = parseStoreConfig('[tickets.status]\ndone = "closed"\ndropped = "closed: x"\n');
+    const config = storeConfigFrom({
+      tickets: { status: { done: 'closed', dropped: 'closed: not planned' } },
+    });
     expect(config.statusLabels).toEqual(DEFAULT_STATUS_LABELS);
   });
 
   it('reads the story type label from [tickets.types]', () => {
-    expect(parseStoreConfig('[tickets.types]\nstory = "type: story"\n').storyTypeLabel).toBe(
+    expect(storeConfigFrom({ tickets: { types: { story: 'type: story' } } }).storyTypeLabel).toBe(
       'type: story',
     );
   });
 
-  it('skips multi-line strings so their prose is never read as keys', () => {
-    const config = parseStoreConfig(
-      ['[tickets]', 'access = """', 'store = "jira"', '"""', 'store = "github"'].join('\n'),
-    );
-    expect(config.store).toBe('github');
+  it('keeps the default for an empty or non-string value', () => {
+    const config = storeConfigFrom({ tickets: { store: '', repo: 7, status: { review: '' } } });
+    expect(config).toMatchObject({ store: 'repo', repo: '' });
+    expect(config.statusLabels.review).toBe('review');
+  });
+});
+
+describe('parseRepo / sameRepo', () => {
+  it('splits OWNER/REPO, with an optional host', () => {
+    expect(parseRepo('acme/shop')).toEqual({ host: '', owner: 'acme', name: 'shop' });
+    expect(parseRepo('ghe.acme.com/acme/shop')).toEqual({
+      host: 'ghe.acme.com',
+      owner: 'acme',
+      name: 'shop',
+    });
   });
 
-  it('does not read keys from other tables', () => {
-    expect(parseStoreConfig('[verbs]\nstore = "github"\n').store).toBe('repo');
+  it('returns null for anything else', () => {
+    expect(parseRepo('')).toBeNull();
+    expect(parseRepo('shop')).toBeNull();
+    expect(parseRepo('acme//shop')).toBeNull();
+  });
+
+  it('compares repositories ignoring case and host', () => {
+    expect(sameRepo('Acme/Shop', 'acme/shop')).toBe(true);
+    expect(sameRepo('github.com/acme/shop', 'acme/shop')).toBe(true);
+    expect(sameRepo('acme/planning', 'acme/shop')).toBe(false);
+    expect(sameRepo('', 'acme/shop')).toBe(false);
   });
 });
 
@@ -174,6 +187,61 @@ describe('listContainers', () => {
   it('skips a program with no initiatives yet', () => {
     container('program-empty');
     expect(listContainers(out)).toEqual([]);
+  });
+
+  describe('ticketFilePath', () => {
+    it('finds a leaf in an epic of an initiative', () => {
+      const shop = container('initiative-shop');
+      const cart = container('initiative-shop', 'tickets', 'epic-cart');
+      expect(ticketFilePath(shop, 'epic-cart', 'story-a.md')).toBe(
+        join(cart, 'tickets', 'story-a.md'),
+      );
+    });
+
+    it('finds a leaf directly under its container', () => {
+      const fix = container('epic-quick-fix');
+      expect(ticketFilePath(fix, 'epic-quick-fix', 'story-a.md')).toBe(
+        join(fix, 'tickets', 'story-a.md'),
+      );
+      expect(ticketFilePath(fix, undefined, 'story-a.md')).toBe(join(fix, 'tickets', 'story-a.md'));
+    });
+
+    it('finds a backlog leaf in the backlog folder itself', () => {
+      const backlog = join(out, 'backlog');
+      mkdirSync(backlog);
+      expect(ticketFilePath(backlog, 'backlog', 'bug-x.md')).toBe(join(backlog, 'bug-x.md'));
+    });
+  });
+});
+
+// ---------------------------------------------------------------------------
+// branchPatterns
+// ---------------------------------------------------------------------------
+
+describe('branchPatterns', () => {
+  const ticket = (over) => ({ container: '/out/initiative-shop', ref: '1.2', file: null, ...over });
+
+  it('matches the 3.x branch of a ticket ref, and its bmad-github 2.x form', () => {
+    expect(branchPatterns(ticket())).toEqual(['story/1.2-*', 'story/1-2-*']);
+    expect(branchPatterns(ticket({ ref: '2.6a' }))).toEqual(['story/2.6a-*', 'story/2-6a-*']);
+  });
+
+  it('matches a bare id, the ref in a standalone epic or an initiative without epics', () => {
+    expect(branchPatterns(ticket({ container: '/out/epic-quick-fix', ref: '3' }))).toEqual([
+      'story/3-*',
+    ]);
+  });
+
+  it('names a backlog ticket by its file, whatever id it carries', () => {
+    expect(
+      branchPatterns(ticket({ container: '/out/backlog', ref: '2', file: 'bug-login-crash.md' })),
+    ).toEqual(['story/bug-login-crash']);
+  });
+
+  it('names a ticket whose ref is its file by that file', () => {
+    expect(branchPatterns(ticket({ ref: 'story-loose.md', file: 'story-loose.md' }))).toEqual([
+      'story/story-loose',
+    ]);
   });
 });
 
@@ -306,7 +374,7 @@ describe('planSync', () => {
     const plan = planSync(
       [
         ticket(),
-        ticket({ container: '/out/backlog', epic: null, ref: 'bug-x.md', tracker_id: '12' }),
+        ticket({ container: '/out/backlog', epic: 'backlog', ref: 'bug-x.md', tracker_id: '12' }),
       ],
       issuesOf(openIssue(11, 'review'), openIssue(12, 'review')),
       options(),
@@ -344,17 +412,101 @@ describe('planSync', () => {
     expect(plan.epicsComplete).toEqual([]);
   });
 
-  it('lists every done ticket for worktree cleanup', () => {
+  it('does not report the backlog, or an initiative without epics, as a finished epic', () => {
+    const plan = planSync(
+      [
+        ticket({ container: '/out/backlog', epic: 'backlog', ref: 'bug-x.md' }),
+        ticket({ container: '/out/initiative-flat', epic: 'initiative-flat', tracker_id: '12' }),
+      ],
+      issuesOf(closedIssue(11), closedIssue(12)),
+      options(),
+    );
+    expect(plan.synced.map((s) => s.to)).toEqual(['done', 'done']);
+    expect(plan.epicsComplete).toEqual([]);
+  });
+
+  it('reports a finished standalone epic', () => {
+    const plan = planSync(
+      [ticket({ container: '/out/epic-quick-fix', epic: 'epic-quick-fix', ref: '3' })],
+      issuesOf(closedIssue(11)),
+      options(),
+    );
+    expect(plan.epicsComplete).toEqual([{ container: 'epic-quick-fix', epic: 'epic-quick-fix' }]);
+  });
+
+  it('lists every done ticket with its container and branch patterns, for worktree cleanup', () => {
     const plan = planSync(
       [
         ticket({ tracker_status: 'review' }),
         ticket({ ref: '1.2', tracker_id: '12', tracker_status: 'done', state: 'done' }),
         ticket({ ref: '1.3', tracker_id: '13' }),
+        ticket({
+          container: '/out/backlog',
+          epic: 'backlog',
+          ref: '2',
+          file: 'bug-x.md',
+          tracker_id: '14',
+          title: 'X',
+        }),
       ],
-      issuesOf(closedIssue(11), closedIssue(12), openIssue(13)),
+      issuesOf(closedIssue(11), closedIssue(12), openIssue(13), closedIssue(14)),
       options(),
     );
-    expect(plan.doneRefs).toEqual(['1.1', '1.2']);
+    expect(plan.doneTickets).toEqual([
+      {
+        container: 'initiative-shop',
+        ref: '1.1',
+        title: 'Add to cart',
+        branches: ['story/1.1-*', 'story/1-1-*'],
+      },
+      {
+        container: 'initiative-shop',
+        ref: '1.2',
+        title: 'Add to cart',
+        branches: ['story/1.2-*', 'story/1-2-*'],
+      },
+      { container: 'backlog', ref: '2', title: 'X', branches: ['story/bug-x'] },
+    ]);
+  });
+
+  it('removes stale status labels from closed issues that are not tickets', () => {
+    const plan = planSync(
+      [ticket()],
+      issuesOf(
+        openIssue(11, 'backlog'),
+        closedIssue(40, 'COMPLETED', 'in-progress', 'bug'),
+        closedIssue(41, 'NOT_PLANNED', 'Review'),
+        closedIssue(42, 'COMPLETED', 'bug'),
+        openIssue(43, 'in-progress'),
+      ),
+      options(),
+    );
+    expect(plan.labelRemovals).toEqual([
+      { number: 40, labels: ['in-progress'] },
+      { number: 41, labels: ['Review'] },
+    ]);
+    expect(plan.synced).toEqual([]);
+  });
+
+  it('keeps the labels of a ticket issue that waits for the user, even though it is closed', () => {
+    const plan = planSync(
+      [ticket({ tracker_status: 'review' })],
+      issuesOf(closedIssue(11, 'COMPLETED', 'review')),
+      options({ mergedPrFor: () => null }),
+    );
+    expect(plan.labelRemovals).toEqual([]);
+  });
+
+  it('syncs only the named issue, without reporting the others as missing', () => {
+    const plan = planSync(
+      [ticket({ tracker_status: 'review' }), ticket({ ref: '1.2', tracker_id: '12' })],
+      issuesOf(closedIssue(11, 'COMPLETED', 'review')),
+      options({ only: new Set([11]) }),
+    );
+    expect(plan.synced.map((s) => s.ref)).toEqual(['1.1']);
+    expect(plan.missing).toEqual([]);
+    // 1.2 is still open in the tree, so the epic is not finished.
+    expect(plan.epicsComplete).toEqual([]);
   });
 });
 
@@ -377,24 +529,42 @@ describe('v2KeyToRef', () => {
 });
 
 describe('planAdoption', () => {
+  const refs = new Set(['1.1', '1.2']);
+
   it('links each issue to its ticket by ref, with its url as remote', () => {
-    const { items, invalid } = planAdoption({
-      '1-1': { number: 4, url: 'https://github.com/a/b/issues/4' },
-      '1-2': { number: 5 },
-    });
+    const { items, unmatched, invalid } = planAdoption(
+      {
+        '1-1': { number: 4, url: 'https://github.com/a/b/issues/4' },
+        '1-2': { number: 5 },
+      },
+      refs,
+    );
     expect(items).toEqual([
       { ref: '1.1', tracker_id: '4', remote: 'https://github.com/a/b/issues/4' },
       { ref: '1.2', tracker_id: '5' },
     ]);
+    expect(unmatched).toEqual([]);
     expect(invalid).toEqual([]);
   });
 
+  it('reports a story with no ticket as unmatched, and never sends it to mirror', () => {
+    const { items, unmatched } = planAdoption(
+      { '1-1': { number: 4 }, '3-4': { number: 9, url: 'u' } },
+      refs,
+    );
+    expect(items).toEqual([{ ref: '1.1', tracker_id: '4' }]);
+    expect(unmatched).toEqual([{ ref: '3.4', tracker_id: '9' }]);
+  });
+
   it('reports keys it cannot adopt, including dry-run and failed entries', () => {
-    const { items, invalid } = planAdoption({
-      'bad-key-x': { number: 4 },
-      '1-3': { number: 0, url: 'dry-run' },
-      '1-4': { number: null, url: 'x', error: 'unparseable-url' },
-    });
+    const { items, invalid } = planAdoption(
+      {
+        'bad-key-x': { number: 4 },
+        '1-3': { number: 0, url: 'dry-run' },
+        '1-4': { number: null, url: 'x', error: 'unparseable-url' },
+      },
+      refs,
+    );
     expect(items).toEqual([]);
     expect(invalid).toEqual(['bad-key-x', '1-3', '1-4']);
   });

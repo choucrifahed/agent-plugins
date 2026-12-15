@@ -1,6 +1,6 @@
 ---
 name: bmad-github-story-sync
-description: 'Mirror GitHub issue state into BMad''s ticket tree on the main checkout: tickets whose issue a merged PR closed become done, status labels and assignees sync back, finished epics are reported, and merged story worktrees and branches are cleaned up. Use when the user asks to sync BMad with GitHub, or just merged a story PR, or when Story Build or Story Init invokes it.'
+description: 'Mirror GitHub issue state into BMad''s ticket tree on the main checkout: tickets whose issue a merged PR closed become done, status labels and assignees sync back, finished epics are reported, and merged story worktrees and branches are cleaned up. Also installs the CI workflow that runs the same sync when an issue closes. Use when the user asks to sync BMad with GitHub, or just merged a story PR, or when Story Build, Story Init or Story Setup CI invokes it.'
 ---
 
 # Story Sync: GitHub → Ticket Tree (on main) + Worktree Cleanup
@@ -15,8 +15,8 @@ never writes a plan's `status`, which belongs to `bmad-build`.
 
 **A ticket becomes `done` only when a merged PR closed its issue.** An issue closed any other way waits for the user.
 
-The `bmad-story-sync` GitHub Actions workflow (Story Setup CI) mirrors a merged story the same way. Both writers are
-idempotent, so running both is fine.
+The `bmad-story-sync` GitHub Actions workflow runs this skill's script for one closed issue, so it makes the same
+writes. Both are idempotent, so running both is fine.
 
 **IMPORTANT:** Run this skill from the main checkout, on the main branch.
 
@@ -24,24 +24,11 @@ idempotent, so running both is fine.
 
 ## On Activation
 
-### Load Config
+Invoke the `bmad-github-story-context` skill. It resolves `{project-root}`, `{repo}` and `{repo-flag}`, and HALTs when
+BMad v7 or Sofia's GitHub store is missing.
 
-1. `{project-root}` is the nearest folder containing `_bmad/`, from the working directory upward.
-2. Run:
-   ```
-   uv run "{project-root}/_bmad/scripts/resolve_config.py" --project-root "{project-root}" --key core.output_folder --key modules.bmad-github.worktree_root
-   ```
-3. Resolve from the JSON output, replacing `{project-root}` in each value:
-   - `{output_folder}` — `core.output_folder`, default `{project-root}/_bmad-output`.
-   - `{worktree_root}` — `modules.bmad-github.worktree_root`, default `{project-root}/../{repo-name}-worktrees`. Replace
-     `{repo-name}` (or `{directory_name}`) with the basename of `{project-root}`, and resolve a relative value against
-     `{project-root}`.
-4. If the command fails, `uv` is missing, or `{project-root}/_bmad/method/scripts/tickets.py` does not exist, report the
-   output and HALT:
-   ```
-   bmad-github 3 needs BMad v7 with the Method module, and uv. Install uv (https://docs.astral.sh/uv/), then run
-   `npx bmad-method` and `bmad setup`. For BMad v6.12, use bmad-github 2.x.
-   ```
+When the calling skill asked to **install the CI workflow**, do only [Install the CI Workflow](#install-the-ci-workflow)
+at the end of this file, then return to it.
 
 ---
 
@@ -78,10 +65,13 @@ It prints one JSON report:
 | `synced` | Tickets whose `tracker_status` changed: `ref`, `title`, `tracker_id`, `from`, `to`, and `pr` when it became `done` |
 | `needs_decision` | Issues closed as completed with no merged PR as the closer; nothing was written for them |
 | `missing_issues` | Tickets whose `tracker_id` names no issue |
-| `labels_cleaned` | Closed issues whose leftover status labels were removed |
+| `labels_cleaned` | Closed issues whose leftover status labels were removed: tickets' issues, and closed issues that are not tickets |
 | `epics_complete` | Epics this run finished: every ticket done or dropped |
-| `done_refs` | Every ticket that is `done` now |
-| `adopted` | Only with `--adopt-v2`: `linked`, `unmatched`, `invalid`, `labels_moved` |
+| `done_tickets` | Every ticket that is `done` now: `container`, `ref`, `title`, and `branches`, the patterns its story branch matches |
+| `changed_files` | The ticket files this run wrote, relative to `{project-root}` |
+| `adopted` | Only with `--adopt-v2`: `initiative`, `linked`, `unmatched`, `invalid`, `labels_moved` |
+
+Keep the `changed_files` of every run without `--dry-run` for Phase 6.
 
 ## Phase 2: Issues Closed Without a Merged PR
 
@@ -97,7 +87,7 @@ For each `needs_decision` entry, ask:
 
 HALT and wait for the answers. Then:
 - **Mark as done** → run the script again with `--accept-closed <n,n>` listing those issue numbers.
-- **Re-open** → `gh issue reopen <n>`. The next sync mirrors its label.
+- **Re-open** → `gh issue reopen <n> {repo-flag}`. The next sync mirrors its label.
 - **Skip** → nothing.
 
 If the issue was really abandoned, suggest asking Sofia (`bmad-agent-po`) to drop the ticket instead: she records why.
@@ -117,11 +107,24 @@ Never close the epic's issue here.
 
 ## Phase 5: Clean Up Worktrees and Branches
 
-A ticket's branch is `story/<ref>-<slug>` (for example `story/1.2-remove-from-cart`), or `story/<file stem>` for a
-backlog ticket. A 2.x branch is `story/<N>-<M>-<slug>` for ticket `<N>.<M>`.
+Each `done_tickets` entry lists the `branches` patterns its story branch matches: `story/<ref>-*` (for example
+`story/1.2-*`, plus `story/1-2-*` for a bmad-github 2.x branch), or `story/<file stem>` for a ticket named by its file,
+such as a backlog ticket.
 
-1. List worktrees and their branches: `git worktree list --porcelain`.
-2. For each worktree whose branch belongs to a ticket in `done_refs`:
+A pattern alone is not proof: two initiatives can each have a ticket `1.2`. **Clean up a branch only when its PR is
+merged.**
+
+1. List worktrees and their branches: `git worktree list --porcelain`. Keep those whose branch matches a pattern of a
+   `done_tickets` entry.
+2. For each, check its PR (in the checkout's repository, so without `{repo-flag}`):
+   ```
+   gh pr view "<branch>" --json state --jq .state
+   ```
+   Continue only on `MERGED`. On `OPEN`, `CLOSED`, or no PR, leave the worktree and the branch alone and report:
+   ```
+   ⚠ Branch <branch> matches done ticket <ref> (<container>), but its PR is <state / missing> — left alone.
+   ```
+3. Remove the worktree:
    ```
    git worktree remove <path>
    ```
@@ -129,24 +132,24 @@ backlog ticket. A 2.x branch is `story/<N>-<M>-<slug>` for ticket `<N>.<M>`.
    ```
    ⚠ Worktree <path> has uncommitted changes — skipped. Inspect and remove it manually if intended.
    ```
-3. Delete the remote branch (the PR merge may have done it already; ignore errors):
+4. Delete the remote branch (the PR merge may have done it already; ignore errors):
    `git push origin --delete <branch> 2>/dev/null || true`
-4. Delete the local branch (ignore errors): `git branch -d <branch> 2>/dev/null || true`
+5. Delete the local branch (ignore errors): `git branch -d <branch> 2>/dev/null || true`
 
 ## Phase 6: Commit and Push Ticket Files
 
-```
-git add "{output_folder}"
-git status --porcelain "{output_folder}"
-```
+Commit only the `changed_files` the script reported, from every run in this session. The output folder also holds
+planning documents the user may be drafting: never stage the folder itself.
 
-If anything is staged:
+No `changed_files` (CI already mirrored everything): skip the commit. Otherwise, from `{project-root}`:
+
 ```
-git commit -m "chore(sync): mirror GitHub ticket status"
+git add -- <changed_files>
+git commit -m "chore(sync): mirror GitHub ticket status" -- <changed_files>
 git push
 ```
 
-Nothing staged (CI already mirrored everything): skip the commit.
+Naming the files on `git commit` too keeps anything else the user had staged out of this commit.
 
 ## Phase 7: Report
 
@@ -162,6 +165,7 @@ Pending:         issue #<n> closed without a merged PR (if any)
 
 Cleanup: <N> worktrees removed, <N> local and <N> remote branches deleted
 Skipped (uncommitted changes): <path> (if any)
+Left alone (PR not merged):    <branch> (if any)
 
 Commit: <"chore(sync): mirror GitHub ticket status" pushed | nothing to commit>
 ```
@@ -174,3 +178,47 @@ Everything is up to date: the ticket tree matches GitHub, and no worktree needed
 ```
 
 When a calling skill invoked this one, return to it after the report.
+
+---
+
+## Install the CI Workflow
+
+Only when a calling skill asked for it (Story Setup CI does). Skip the pre-flight checks and the phases above.
+
+The workflow, `./assets/bmad-story-sync.yml`, triggers when an issue is closed as completed and runs a copy of
+`./scripts/sync-github-status.mjs` with `--issue <n>`. So the script goes into the repository with it.
+
+1. **Issues in another repository:** if `{repo}` is set and is not the checkout's repository
+   (`gh repo view --json nameWithOwner --jq .nameWithOwner`), STOP and tell the user:
+   ```
+   The ticket store keeps its issues in {repo}. A workflow in this repository never sees those issues close, so it
+   cannot mark tickets done. Run Story Sync (SY) after merging instead.
+   ```
+2. **Existing workflow:** if `.github/workflows/bmad-story-sync.yml` exists:
+   - It mentions `sprint-status.yaml`: it is the bmad-github 2.x workflow, which fails on BMad v7. Tell the user it will
+     be replaced, and continue.
+   - Otherwise ask whether to overwrite it with the latest template. HALT and wait for the answer. If the user declines,
+     stop here.
+3. **Install both files, unchanged** (copy them, do not retype them):
+   ```
+   mkdir -p .github/workflows .github/scripts
+   cp "{skill-root}/assets/bmad-story-sync.yml" .github/workflows/bmad-story-sync.yml
+   cp "{skill-root}/scripts/sync-github-status.mjs" .github/scripts/bmad-story-sync.mjs
+   ```
+4. **Check BMad is committed:** `git ls-files _bmad/scripts/resolve_config.py _bmad/method/scripts/tickets.py
+   _bmad/custom/ticketing-store-config.toml` must list all three. Name any that is missing: the workflow fails without
+   it.
+5. Report:
+   ```
+   Installed .github/workflows/bmad-story-sync.yml and .github/scripts/bmad-story-sync.mjs
+
+   When an issue is closed as completed, the workflow runs Story Sync's script for that issue. It:
+     - Marks the ticket whose tracker_id is the issue done, when a merged PR closed it
+     - Removes the issue's status label (also on a closed issue that is not a ticket)
+     - Commits and pushes the ticket file to main
+     - Warns, and writes nothing, when the issue closed without a merged PR
+
+   Commit both files, and BMad's _bmad/ folder with _bmad/custom/ticketing-store-config.toml. Story Sync (SY) still
+   cleans up local worktrees and branches, and handles issues closed without a merged PR. Re-run Story Setup CI after
+   updating bmad-github, so the script copy stays current.
+   ```

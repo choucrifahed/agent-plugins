@@ -69,8 +69,11 @@ layout.
 | `/story-build` | SB | `main` *or* a `story/<ref>-<slug>` worktree | Sync, pick the next ready ticket (or use the current worktree's), claim its issue, create or reuse a worktree, invoke `bmad-build`, then push and open a PR that closes the issue |
 | `/story-open-pr` | SPR | `story/<ref>-<slug>` worktree | Push the branch and open (or update) its PR with `Closes #N`, shared labels, and the `review` label. `/story-build` runs it for you |
 | `/story-review` | SR | `story/<ref>-<slug>` worktree | **Optional** extra review of the open PR with `bmad-code-review`; pushes fixes |
-| `/story-sync` | SY | `main` | Mirror GitHub into the ticket tree: tickets whose issue a merged PR closed become `done`; report finished epics; clean up worktrees and branches |
-| `/story-setup-ci` | SCI | `main` | Install the BMAD Story Sync GitHub Actions workflow, which marks a ticket `done` when a merged PR closes its issue |
+| `/story-sync` | SY | `main` | Mirror GitHub into the ticket tree: tickets whose issue a merged PR closed become `done`; report finished epics; clean up the worktrees and branches of merged PRs |
+| `/story-setup-ci` | SCI | `main` | Install the BMAD Story Sync GitHub Actions workflow and the script it runs, which mark a ticket `done` when a merged PR closes its issue |
+
+A seventh skill, `bmad-github-story-context`, is internal: the others invoke it to resolve BMad's paths, the store's
+settings, and the ticket a story branch belongs to. You never call it yourself.
 
 In Claude Code, type the slash form (e.g. `/story-build`). Through BMad, ask for the skill by name or by what you want
 ("build the next story on GitHub"): `bmad` routes to it from the module's help.
@@ -134,6 +137,7 @@ longer creates issues or keeps its own issue map: it builds on Sofia's GitHub st
   `npx bmad-method install --custom-source`. The module ships `bmod.toml` and `help/routing.toml` instead of `module.yaml`
   and `module-help.csv`, and BMad's two-letter menu codes are gone.
 - **Story Sync CI workflow:** re-run `/story-setup-ci`. The 2.x workflow edits `sprint-status.yaml` and fails on BMad v7.
+  The new one runs a copy of Story Sync's script, installed as `.github/scripts/bmad-story-sync.mjs`.
 
 **What maps to what:**
 
@@ -171,8 +175,8 @@ longer creates issues or keeps its own issue map: it builds on Sofia's GitHub st
 
    A 2.x story that `bmad migrate method` renumbered or dropped is reported as unmatched; link it by hand with Sofia.
 6. **Replace the CI workflow:** if you use it, run `/story-setup-ci` and commit the new
-   `.github/workflows/bmad-story-sync.yml`. Make sure `_bmad/` is committed, including
-   `_bmad/custom/ticketing-store-config.toml`.
+   `.github/workflows/bmad-story-sync.yml` and `.github/scripts/bmad-story-sync.mjs`. Make sure `_bmad/` is committed,
+   including `_bmad/custom/ticketing-store-config.toml`.
 7. **Check `worktree_root`:** a value in `_bmad/custom/config.toml` or `config.user.toml` carries over. A `{repo-name}`
    placeholder still works.
 8. **Resume open branches:** in each 2.x story worktree, merge the migrated main branch (`git merge main`) to get the v7
@@ -213,17 +217,21 @@ If you only installed the Claude Code plugin, the key is absent and the default 
 
 #### Ticketing store
 
-The plugin reads Sofia's store config, `_bmad/custom/ticketing-store-config.toml`:
+The plugin reads Sofia's store config, `_bmad/custom/ticketing-store-config.toml`. When several repositories share one
+BMad workspace, it reads the workspace's file first and the project's over it, as BMad does:
 
 | Key | Used for |
 |---|---|
 | `[tickets] store` | Must be `github` |
-| `[tickets] repo` | The repository, when it is not the checkout's `origin` (passed to `gh` as `-R`) |
+| `[tickets] repo` | The repository that holds the issues, when it is not the checkout's `origin` (passed to `gh issue` as `-R`) |
 | `[tickets.status]` `backlog`, `in-progress`, `review` | The status label names, when you renamed them |
 | `[tickets.types]` `story` | The story type label added when adopting 2.x issues |
 
-If you rename status labels, also set `STATUS_LABELS` in `.github/workflows/bmad-story-sync.yml` (`/story-setup-ci` does
-it for you).
+The CI workflow reads the same file, so renamed labels need no change there.
+
+When `repo` names another repository, branches and PRs stay in the checkout's repository and each PR closes its issue
+with `Closes OWNER/REPO#N`. The CI workflow cannot run in that setup, because a workflow only sees issues close in its
+own repository: `/story-setup-ci` says so, and you run `/story-sync` after merging instead.
 
 #### BMad paths
 
@@ -232,8 +240,13 @@ and reads and writes tickets only through BMad's `_bmad/method/scripts/tickets.p
 `tracker_status` and `assignee` (and `tracker_id` and `remote` when adopting 2.x issues), never a plan's `status`, which
 belongs to `bmad-build`.
 
-The Story Sync CI workflow runs the same scripts, so the repository must commit BMad's `_bmad/` folder. It sees only the
-committed layers, so it searches every initiative rather than your personal `active_initiative`.
+The Story Sync CI workflow runs a copy of Story Sync's own script for the one issue that closed, which runs the same
+BMad scripts. So the repository must commit BMad's `_bmad/` folder. It sees only the committed layers, so it searches
+every initiative rather than your personal `active_initiative`. Re-run `/story-setup-ci` after updating the plugin to
+refresh that copy.
+
+`/story-sync` commits only the ticket files it wrote. Other files in BMad's output folder, such as a PRD you are
+drafting, are never staged.
 
 ### GitHub Layout
 
@@ -277,6 +290,9 @@ new one is added:
 | review | `review` label | `/story-build` (via `/story-open-pr`) | PR open; `/story-review` keeps it |
 | done | closed (completed), no status label | merging the PR; `/story-sync` or CI mirror it | Only with a merged PR as the closer |
 | dropped | closed (not planned) | Sofia | |
+
+`/story-sync` and the CI workflow also remove a status label left on any other closed issue: agents sometimes label
+issues that are not tickets.
 
 The ticket tree learns GitHub's state when it is mirrored: `/story-sync` (which `/story-build` runs first), the CI
 workflow, or Sofia's own board sync. `bmad-build` separately marks its plan `built` when it finishes; the plugin leaves

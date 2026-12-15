@@ -26,7 +26,7 @@ Tests live in `tests/` mirroring the plugin structure:
 tests/
   bmad-github/
     sync-github-status.test.mjs   # Story Sync's script: store config, GitHub state -> tickets, 2.x adoption
-    skills.test.mjs               # Skill layout, no duplicated files, bmod.toml records, versions
+    skills.test.mjs               # Skill layout, no duplicated files or shared steps, bmod.toml records, versions
 ```
 
 Run a specific test file:
@@ -46,8 +46,15 @@ uv run /tmp/bmad-method/skills/core-tools/bmad/scripts/validate_manifests.py --p
 for d in bmad-github/skills/*/; do uv run /tmp/bmad-method/tools/validate_skills.py --strict "$d"; done
 ```
 
-When you move to a newer BMad release, update the tag here, in `.github/workflows/ci.yml`, in the README's "Tested
-with", and the `required_skills` versions in `bmod-bmad-github/bmod.toml`.
+Workflows pin everything that is not GitHub's own to a full commit SHA, with the tag as a trailing comment: the
+`astral-sh/setup-uv` action (in `.github/workflows/ci.yml` and in the template Story Setup CI installs,
+`bmad-github-story-sync/assets/bmad-story-sync.yml`) and the BMad checkout in `ci.yml`. A tag can be moved; a commit
+cannot. `skills.test.mjs` fails on a tag, and when the two files pin different `setup-uv` commits. To get a tag's
+commit: `gh api repos/<owner>/<repo>/commits/<tag> --jq .sha`.
+
+When you move to a newer BMad release, update the tag here, the commit and its tag comment in
+`.github/workflows/ci.yml`, the README's "Tested with", and the `required_skills` versions in
+`bmod-bmad-github/bmod.toml`.
 
 ### Try the module in a BMad project
 
@@ -62,7 +69,9 @@ repository for Sofia's GitHub store; without one, you can still check that `bmad
 skills.
 
 `sync-github-status.mjs` can be exercised without GitHub: put a fake `gh` first on `PATH` that serves issues from a JSON
-file, and run the script with `--dry-run` from a BMad v7 project.
+file, and run the script with `--dry-run` from a BMad v7 project. `--issue <n>` is the mode the CI workflow uses: it
+syncs that one issue. The workflow (`assets/bmad-story-sync.yml`) holds no sync logic of its own, so its two shell steps
+can be run locally the same way, with `RUNNER_TEMP`, `ISSUE_NUMBER` and `GITHUB_REPOSITORY` set.
 
 ## Linting & Formatting
 
@@ -113,9 +122,10 @@ agent-plugins/
 │       ├── bmad-github-story-open-pr/    # push + PR, invoked by Story Build
 │       ├── bmad-github-story-review/
 │       ├── bmad-github-story-sync/
-│       │   └── scripts/sync-github-status.mjs       # GitHub -> ticket tree via tickets.py mirror (Node.js)
-│       └── bmad-github-story-setup-ci/
-│           └── assets/bmad-story-sync.yml           # GitHub Actions template
+│       │   ├── scripts/sync-github-status.mjs       # GitHub -> ticket tree via tickets.py mirror (Node.js)
+│       │   └── assets/bmad-story-sync.yml           # GitHub Actions template: runs a copy of the script
+│       ├── bmad-github-story-setup-ci/   # asks Story Sync to install the workflow and the script
+│       └── bmad-github-story-context/    # shared steps: config, store, ticket of a story branch (no [skill.help])
 ├── tests/
 │   └── bmad-github/
 ├── package.json

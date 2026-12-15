@@ -27,54 +27,25 @@ BMad recommends a **fresh chat** for each `bmad-build` run. Start this skill in 
 
 ## On Activation
 
-### Load Config
-
-1. `{project-root}` is the nearest folder containing `_bmad/`, from the working directory upward. In a linked git
-   worktree that has no `_bmad/`, use the main checkout: the parent of
-   `git rev-parse --path-format=absolute --git-common-dir`.
-2. `{main-checkout}` is the parent of `git rev-parse --path-format=absolute --git-common-dir`.
-3. Run:
-   ```
-   uv run "{project-root}/_bmad/scripts/resolve_config.py" --project-root "{project-root}" --key modules.bmad-github.worktree_root
-   ```
-4. `{worktree_root}` is `modules.bmad-github.worktree_root`, default `{project-root}/../{repo-name}-worktrees`. Replace
-   `{project-root}` with `{main-checkout}` and `{repo-name}` with the basename of `{main-checkout}`, then resolve a
-   relative value against `{main-checkout}`. `{directory_name}`, if still present, is that basename too.
-5. `{tickets}` stands for `uv run "{project-root}/_bmad/method/scripts/tickets.py" --project-root "{project-root}"`.
-6. Read `{project-root}/_bmad/custom/ticketing-store-config.toml`:
-   - `[tickets] store` must be `github`. Otherwise HALT: "bmad-github 3 builds on Sofia's GitHub Issues store. Run Story
-     Init (SI) first."
-   - `[tickets] repo`, when set, is `{repo}`: pass `-R {repo}` to every `gh issue` call.
-   - `{status-backlog}`, `{status-in-progress}`, `{status-review}` are the labels under `[tickets.status]` for `backlog`,
-     `in-progress` and `review`, default the same words.
-7. If the command fails, `uv` is missing, or `{project-root}/_bmad/method/scripts/tickets.py` does not exist, report the
-   output and HALT:
-   ```
-   bmad-github 3 needs BMad v7 with the Method module, and uv. Install uv (https://docs.astral.sh/uv/), then run
-   `npx bmad-method` and `bmad setup`. For BMad v6.12, use bmad-github 2.x.
-   ```
+Invoke the `bmad-github-story-context` skill. It resolves `{project-root}`, `{worktree_root}`, `{tickets}`, the store's
+`{repo-flag}` and status labels (`{status-backlog}`, `{status-in-progress}`, `{status-review}`), `{context}`, and, in a
+story worktree, the branch's ticket. It HALTs when BMad v7 or Sofia's GitHub store is missing.
 
 ---
 
-## Phase 1: Detect Worktree Context
+## Phase 1: Check the Worktree Context
 
-```
-git branch --show-current
-```
-
-| Branch name | Context | Worktree in Phase 6 |
+| `{context}` | Branch | Worktree in Phase 6 |
 |---|---|---|
-| the repository's main branch | **main checkout** | Create or reuse one |
-| `story/<…>` | **story worktree** | Reuse the current one |
-| any other branch | **unrecognized** | HALT |
+| `main` | the repository's main branch | Create or reuse one |
+| `worktree` | `story/<…>` | Reuse the current one |
+| `other` | any other branch | HALT |
 
-If the branch is unrecognized, print and HALT:
+If `{context}` is `other`, print and HALT:
 ```
 Current branch is `<branch>`. Story Build expects the main branch or a story/<ref>-<slug> branch.
 Switch to the main checkout (or to the story worktree you want to continue) and re-run.
 ```
-
-Save `{context}` = `main` | `worktree`.
 
 ---
 
@@ -93,14 +64,13 @@ Save `{context}` = `main` | `worktree`.
 
 ## Phase 3: Pick the Ticket
 
-Determine `{ref}`, first match wins:
+**`{context}` is `worktree`:** the context skill already resolved the ticket from the branch name: `{ref}`, `{type}`,
+`{title}`, `{state}`, `{issue_number}`, `{plan_file}` and `{ticket_key}`. Continue with Phase 4.
 
-1. **`{context}` is `worktree`:** read the ticket from the branch name after `story/`:
-   - `<epic id>.<entry id>-<slug>` (for example `1.2-remove-from-cart`) → `{ref}` = `1.2`.
-   - A bmad-github 2.x branch, `<N>-<M>-<slug>` → `{ref}` = `<N>.<M>`.
-   - Otherwise, the whole suffix names a backlog ticket's file: `{ref}` = `<suffix>.md`.
-2. **The user named a ticket** ("build 1.3", a ticket file, or a title phrase): use it as `{ref}`.
-3. **Otherwise, the next ready ticket:**
+**`{context}` is `main`:** determine `{ref}`, first match wins:
+
+1. **The user named a ticket** ("build 1.3", a ticket file, or a title phrase): use it as `{ref}`.
+2. **Otherwise, the next ready ticket:**
    ```
    {tickets} next --synced
    ```
@@ -116,10 +86,11 @@ Then resolve it:
 {tickets} find <ref>
 ```
 A non-zero exit: show its error and HALT. From the output take:
-- `{ref}` — find's `ref`; `{type}` — `story`, `spike` or `bug`; `{title}`; `{plan_file}` — find's `plan`.
+- `{ref}` — find's `ref`; `{type}` — `story`, `spike` or `bug`; `{title}`; `{state}`; `{plan_file}` — find's `plan`.
 - `{issue_number}` — find's `tracker_id`.
-- `{ticket_key}` — `<ref>-<slug>`, where `<slug>` is `{title}` in kebab-case, cut to 40 characters at a word boundary;
-  for a backlog ticket, the stem of its file. In a story worktree, keep the branch's own suffix as `{ticket_key}`.
+- `{ticket_key}` — the branch suffix. `<ref>-<slug>`, where `<slug>` is `{title}` in kebab-case, cut to 40 characters at
+  a word boundary: `1.2-remove-from-cart`, or `3-remove-from-cart` in a standalone epic. When `{ref}` is a file name (a
+  backlog ticket, for example), `{ticket_key}` is the file's stem instead: `bug-login-crash`.
 
 ---
 
@@ -141,7 +112,7 @@ A non-zero exit: show its error and HALT. From the output take:
    ```
    `tickets.py` counts a prerequisite as met once it reaches review, so parallel work is never held back by numbering
    alone.
-3. **Not finished:** if find's `state` is `done` or `dropped`, HALT and say so — unless the user's request carries new
+3. **Not finished:** if `{state}` is `done` or `dropped`, HALT and say so — unless the user's request carries new
    intent for this ticket (for example "address these review findings"); then continue.
 
 ---
@@ -151,7 +122,7 @@ A non-zero exit: show its error and HALT. From the output take:
 Check the issue live, then flip its label. The label is the cross-agent lock:
 
 ```
-gh issue view {issue_number} --json state,labels,assignees
+gh issue view {issue_number} {repo-flag} --json state,labels,assignees
 ```
 
 - Closed → HALT: the ticket is finished or dropped on GitHub; run Story Sync (SY).
@@ -159,8 +130,10 @@ gh issue view {issue_number} --json state,labels,assignees
   agent holds it. HALT and suggest another ticket.
 
 ```
-gh issue edit {issue_number} --remove-label "{status-backlog}" --add-label "{status-in-progress}" --add-assignee "@me"
+gh issue edit {issue_number} {repo-flag} --remove-label "{status-backlog}" --remove-label "{status-review}" --add-label "{status-in-progress}" --add-assignee "@me"
 ```
+
+Both other status labels are removed: a ticket claimed again from `review` (to address findings) must not keep two.
 
 Do not write ticket files on the main branch: the next Story Sync mirrors the new state.
 
@@ -180,7 +153,7 @@ Issue:            #{issue_number} — {status-in-progress}
 ### `{context}` is `main`
 
 1. Check for an existing worktree or branch, in 3.x form (`story/{ticket_key}`) and, for a migrated ticket, 2.x form
-   (`story/<N>-<M>-*`):
+   (`story/<N>-<M>-*`). If a 2.x branch exists, use its suffix as `{ticket_key}` from here on:
    ```
    git worktree list
    git branch --list "story/{ticket_key}"
@@ -198,8 +171,9 @@ Issue:            #{issue_number} — {status-in-progress}
      ```
    If `git worktree add -b` fails because another agent just created the branch, retry without `-b`. If that also
    fails, the ticket is being worked on elsewhere: tell the user and HALT.
-2. Change into the worktree and run every later command from there. Re-resolve `{project-root}` and `{plan_file}` (run
-   `{tickets} find {ref}` again) so they point inside the worktree.
+2. Change into the worktree and run every later command from there. Re-resolve `{project-root}` (the nearest folder
+   containing `_bmad/`, else the main checkout) and `{plan_file}` (run `{tickets} find {ref}` again) so they point
+   inside the worktree.
 3. Print:
    ```
    === Worktree Ready ===
