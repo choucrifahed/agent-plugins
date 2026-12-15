@@ -7,13 +7,15 @@ const REPO_ROOT = join(dirname(fileURLToPath(import.meta.url)), '../..');
 const PLUGIN_ROOT = join(REPO_ROOT, 'bmad-github');
 const SKILLS_ROOT = join(PLUGIN_ROOT, 'skills');
 
-// Header BMad's installer expects (tools/installer/modules/module-help-schema.js).
-const MODULE_HELP_CSV_HEADER =
-  'module,skill,display-name,menu-code,description,action,args,phase,preceded-by,followed-by,required,output-location,outputs';
+// The module record (BMad v7): `bmod-<code>/` holds `[bmod]`; every other skill is a member.
+const RECORD = 'bmod-bmad-github';
+// validate_skills.py SKILL-06: the fixed description of a module record.
+const RECORD_DESCRIPTION = 'Required bmod metadata. Never invoke this skill.';
 
 const skillDirs = readdirSync(SKILLS_ROOT)
   .filter((name) => statSync(join(SKILLS_ROOT, name)).isDirectory())
   .filter((name) => existsSync(join(SKILLS_ROOT, name, 'SKILL.md')));
+const memberDirs = skillDirs.filter((name) => name !== RECORD);
 
 function frontmatter(skill) {
   const content = readFileSync(join(SKILLS_ROOT, skill, 'SKILL.md'), 'utf-8');
@@ -21,8 +23,9 @@ function frontmatter(skill) {
   return match ? match[1] : '';
 }
 
-function isShim(skill) {
-  return /^\s+lifecycle:\s*shim\s*$/m.test(frontmatter(skill));
+function description(skill) {
+  const raw = frontmatter(skill).match(/^description:\s*(.*)$/m)?.[1] ?? '';
+  return raw.startsWith("'") ? raw.slice(1, -1).replaceAll("''", "'") : raw;
 }
 
 function filesUnder(dir) {
@@ -31,19 +34,26 @@ function filesUnder(dir) {
     .filter((path) => statSync(path).isFile());
 }
 
-function parseCsvLine(line) {
-  const cells = [];
-  let cell = '';
-  let quoted = false;
-  for (const ch of line) {
-    if (ch === '"') quoted = !quoted;
-    else if (ch === ',' && !quoted) {
-      cells.push(cell);
-      cell = '';
-    } else cell += ch;
-  }
-  cells.push(cell);
-  return cells;
+function readToml(...parts) {
+  return readFileSync(join(SKILLS_ROOT, ...parts), 'utf-8');
+}
+
+/** The text of one TOML table (`''` for the root table), enough for these flat manifests. */
+function tomlTable(content, table) {
+  const parts = content.split(/^\[/m);
+  return table === '' ? parts[0] : (parts.find((part) => part.startsWith(`${table}]`)) ?? '');
+}
+
+/** A `key = "value"` string in one TOML table. */
+function tomlString(content, table, key) {
+  return tomlTable(content, table).match(new RegExp(`^${key}\\s*=\\s*"([^"]*)"`, 'm'))?.[1];
+}
+
+/** A `key = [ "a", "b" ]` list of strings in one TOML table. */
+function tomlStringList(content, table, key) {
+  const body = tomlTable(content, table);
+  const list = body.match(new RegExp(`^${key}\\s*=\\s*\\[([\\s\\S]*?)\\]`, 'm'))?.[1] ?? '';
+  return [...list.matchAll(/"([^"]+)"/g)].map((m) => m[1]);
 }
 
 describe('skills are self-contained (BMad skill layout)', () => {
@@ -94,47 +104,58 @@ describe('no file is duplicated across skills', () => {
   });
 });
 
-describe('module-help.csv', () => {
-  const lines = readFileSync(join(SKILLS_ROOT, 'module-help.csv'), 'utf-8').trim().split('\n');
-  const rows = lines.slice(1).map(parseCsvLine);
+describe('BMad v7 module record (bmod.toml)', () => {
+  const record = readToml(RECORD, 'bmod.toml');
+  const source = tomlString(record, 'bmod', 'update_source');
 
-  it('uses the header BMad expects', () => {
-    expect(lines[0]).toBe(MODULE_HELP_CSV_HEADER);
+  it('has no v6 manifests left', () => {
+    expect(existsSync(join(SKILLS_ROOT, 'module.yaml'))).toBe(false);
+    expect(existsSync(join(SKILLS_ROOT, 'module-help.csv'))).toBe(false);
   });
 
-  it('has 13 cells per row', () => {
-    for (const row of rows) expect(row, row[1]).toHaveLength(13);
+  it('is the bmad-github module, updated from this repository', () => {
+    expect(tomlString(record, 'bmod', 'code')).toBe('bmad-github');
+    expect(source).toBe('github:choucrifahed/agent-plugins/bmad-github/skills');
   });
 
-  it('lists every active skill, and no deprecated skill', () => {
-    const listed = rows.map((row) => row[1]).sort();
-    const active = skillDirs.filter((skill) => !isShim(skill)).sort();
-    expect(listed).toEqual(active);
+  it('lists every member skill, and nothing else', () => {
+    expect(tomlStringList(record, 'bmod', 'skills').sort()).toEqual([...memberDirs].sort());
   });
 
-  it('has unique menu codes', () => {
-    const codes = rows.map((row) => row[3]);
-    expect(new Set(codes).size).toBe(codes.length);
+  it('has the fixed record description', () => {
+    expect(description(RECORD)).toBe(RECORD_DESCRIPTION);
+  });
+
+  it.each(memberDirs)('%s: names the record and its source', (skill) => {
+    const member = readToml(skill, 'bmod.toml');
+    expect(tomlString(member, 'skill', 'bmod')).toBe(RECORD);
+    expect(tomlString(member, 'skill', 'source')).toBe(source);
+  });
+
+  it('never ships a retired skill', () => {
+    const removed = tomlStringList(readToml(RECORD, 'retired.toml'), '', 'removed');
+    expect(removed).toEqual(['bmad-github-story-create', 'bmad-github-story-dev']);
+    for (const name of removed) expect(skillDirs).not.toContain(name);
   });
 });
 
-describe('deprecated skills follow the BMad shim convention', () => {
-  it.each(skillDirs.filter(isShim))('%s: description starts with "Deprecated"', (skill) => {
-    expect(frontmatter(skill)).toMatch(/^description: ["']Deprecated: /m);
+describe('skill descriptions (BMad v7 SKILL-06)', () => {
+  it.each(memberDirs)('%s: says when to use it, within 1024 characters', (skill) => {
+    expect(description(skill)).toMatch(/Use (when|if)/);
+    expect(description(skill).length).toBeLessThanOrEqual(1024);
   });
 });
 
 describe('version numbers', () => {
-  it('match across marketplace.json, plugin.json and module.yaml', () => {
+  it('match across marketplace.json, plugin.json and bmod.toml', () => {
     const marketplace = JSON.parse(
       readFileSync(join(REPO_ROOT, '.claude-plugin/marketplace.json'), 'utf-8'),
     );
     const plugin = JSON.parse(
       readFileSync(join(PLUGIN_ROOT, '.claude-plugin/plugin.json'), 'utf-8'),
     );
-    const moduleYaml = readFileSync(join(SKILLS_ROOT, 'module.yaml'), 'utf-8');
-    const moduleVersion = moduleYaml.match(/^version:\s*"?([^"\n]+)"?$/m)?.[1];
+    const bmodVersion = tomlString(readToml(RECORD, 'bmod.toml'), 'bmod', 'version');
     expect(plugin.version).toBe(marketplace.plugins[0].version);
-    expect(moduleVersion).toBe(plugin.version);
+    expect(bmodVersion).toBe(plugin.version);
   });
 });

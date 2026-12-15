@@ -3,7 +3,7 @@
 ## Prerequisites
 
 - [Node.js](https://nodejs.org/) v22.12+ (for scripts and tests; Vitest 5 requires it, CI runs Node 26)
-- [`uv`](https://docs.astral.sh/uv/) (to run BMad's skill validator and to try the module in a BMad project)
+- [`uv`](https://docs.astral.sh/uv/) (to run BMad's validators and to try the module in a BMad project)
 ## Setup
 
 ```bash
@@ -25,32 +25,44 @@ Tests live in `tests/` mirroring the plugin structure:
 ```
 tests/
   bmad-github/
-    sync-stories-to-github.test.mjs   # Tests for the batch sync script
-    skills.test.mjs                   # Skill layout, no duplicated files, module-help.csv, versions
+    sync-github-status.test.mjs   # Story Sync's script: store config, GitHub state -> tickets, 2.x adoption
+    skills.test.mjs               # Skill layout, no duplicated files, bmod.toml records, versions
 ```
 
 Run a specific test file:
 ```bash
-npx vitest run tests/bmad-github/sync-stories-to-github.test.mjs
+npx vitest run tests/bmad-github/sync-github-status.test.mjs
 ```
 
-### BMad skill validator
+### BMad validators
 
-BMad ships a deterministic skill validator. Run it against each skill before a release:
+BMad v7 ships two deterministic validators: `validate_manifests.py` checks the module's `bmod.toml` files, help and
+`retired.toml`; `validate_skills.py` lints each skill. CI runs both against the BMad release in the README ("Tested
+with"). To run them locally:
 
 ```bash
-npm pack bmad-method@<version> && tar xzf bmad-method-<version>.tgz
-for d in bmad-github/skills/*/; do uv run --python 3.11 package/tools/validate_skills.py --strict "$d"; done
+git clone --depth 1 --branch v7.2.1 https://github.com/bmad-code-org/BMAD-METHOD.git /tmp/bmad-method
+uv run /tmp/bmad-method/skills/core-tools/bmad/scripts/validate_manifests.py --project-root bmad-github
+for d in bmad-github/skills/*/; do uv run /tmp/bmad-method/tools/validate_skills.py --strict "$d"; done
 ```
+
+When you move to a newer BMad release, update the tag here, in `.github/workflows/ci.yml`, in the README's "Tested
+with", and the `required_skills` versions in `bmod-bmad-github/bmod.toml`.
 
 ### Try the module in a BMad project
 
 ```bash
-npx bmad-method install --directory /tmp/demo --modules bmm \
-  --custom-source "$PWD/bmad-github/skills" --tools claude-code --yes
+mkdir /tmp/demo && cd /tmp/demo && git init
+npx bmad-method install -d . -m core-tools,method -t claude-code -y
+npx skills add "$OLDPWD/bmad-github/skills" --skill '*'
 ```
 
-Add `--shims` to also install the deprecated skills (`bmad-github-story-create`, `bmad-github-story-dev`).
+Then, in Claude Code inside `/tmp/demo`, ask the `bmad` agent to run `bmad setup bmad-github`. Story Init needs a GitHub
+repository for Sofia's GitHub store; without one, you can still check that `bmad` lists the module and routes to its
+skills.
+
+`sync-github-status.mjs` can be exercised without GitHub: put a fake `gh` first on `PATH` that serves issues from a JSON
+file, and run the script with `--dry-run` from a BMad v7 project.
 
 ## Linting & Formatting
 
@@ -75,9 +87,10 @@ The version must be consistent across all three files:
 |------|-------|
 | `.claude-plugin/marketplace.json` | `plugins[0].version` |
 | `bmad-github/.claude-plugin/plugin.json` | `version` |
-| `bmad-github/skills/module.yaml` | `version` |
+| `bmad-github/skills/bmod-bmad-github/bmod.toml` | `[bmod]` `version` |
 
 When releasing a new version, update all three files to the same semver value. `skills.test.mjs` checks that they match.
+BMad's update checks read `bmod.toml` from `main`, so users are offered the new version as soon as it is merged.
 
 ## Project Structure
 
@@ -88,21 +101,21 @@ agent-plugins/
 ├── bmad-github/                  # The bmad-github plugin (also a BMAD module)
 │   ├── .claude-plugin/
 │   │   └── plugin.json           # Claude Code plugin manifest
-│   └── skills/                   # Claude Code skills dir AND the BMAD module source (--custom-source)
-│       ├── module.yaml           # BMAD module manifest
-│       ├── module-help.csv       # BMAD help entries (SI/SB/SPR/SR/SY/SCI)
-│       ├── bmad-github-story-init/
-│       │   ├── SKILL.md
-│       │   └── scripts/sync-stories-to-github.mjs   # Batch sync script (Node.js)
-│       ├── bmad-github-story-build/SKILL.md
-│       ├── bmad-github-story-open-pr/SKILL.md       # push + PR, invoked by Story Build and Story Dev
-│       ├── bmad-github-story-review/SKILL.md
-│       ├── bmad-github-story-sync/SKILL.md
-│       ├── bmad-github-story-setup-ci/
-│       │   ├── SKILL.md
-│       │   └── assets/bmad-story-sync.yml           # GitHub Actions template
-│       ├── bmad-github-story-create/SKILL.md        # deprecated (lifecycle: shim)
-│       └── bmad-github-story-dev/SKILL.md           # deprecated (lifecycle: shim)
+│   └── skills/                   # Claude Code skills dir AND the BMad module (`npx skills add .../bmad-github/skills`)
+│       ├── bmod-bmad-github/     # BMad module record: never invoked
+│       │   ├── SKILL.md          # fixed stub pointing to `bmad setup bmad-github`
+│       │   ├── bmod.toml         # [bmod]: code, version, members, required skills, worktree_root question
+│       │   ├── retired.toml      # removed skills (story-create, story-dev)
+│       │   ├── migration-1.toml  # `bmad migrate bmad-github`: 2.x (BMad v6) -> 3.x (BMad v7)
+│       │   └── help/             # routing.toml (bmad's routing) + v2-to-v3.md topic
+│       ├── bmad-github-story-init/       # SKILL.md + bmod.toml ([skill] + [skill.help]), like every member
+│       ├── bmad-github-story-build/
+│       ├── bmad-github-story-open-pr/    # push + PR, invoked by Story Build
+│       ├── bmad-github-story-review/
+│       ├── bmad-github-story-sync/
+│       │   └── scripts/sync-github-status.mjs       # GitHub -> ticket tree via tickets.py mirror (Node.js)
+│       └── bmad-github-story-setup-ci/
+│           └── assets/bmad-story-sync.yml           # GitHub Actions template
 ├── tests/
 │   └── bmad-github/
 ├── package.json

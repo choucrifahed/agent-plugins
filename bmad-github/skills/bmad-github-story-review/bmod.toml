@@ -1,0 +1,10 @@
+[skill]
+bmod = "bmod-bmad-github"
+source = "github:choucrifahed/agent-plugins/bmad-github/skills"
+
+[skill.help]
+phase = "validate"
+when = "Optional second review of an open story PR, then push the fixes"
+not_when = "No PR yet (run bmad-github-story-build)"
+writes = "Code Review block in the plan, fix commits"
+after = ["bmad-github-story-sync"]

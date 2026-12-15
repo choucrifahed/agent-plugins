@@ -1,0 +1,10 @@
+[skill]
+bmod = "bmod-bmad-github"
+source = "github:choucrifahed/agent-plugins/bmad-github/skills"
+
+[skill.help]
+phase = "plan"
+when = "Connect the ticket tree to GitHub Issues, or adopt the issues bmad-github 2.x created"
+not_when = "The GitHub store is set up and every ticket published (ask bmad-agent-po to publish new ones)"
+writes = "_bmad/custom/ticketing-store-config.toml, ticket tracker_id and remote"
+after = ["bmad-github-story-setup-ci", "bmad-github-story-build"]

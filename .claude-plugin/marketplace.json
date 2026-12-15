@@ -11,7 +11,7 @@
       "name": "bmad-github",
       "source": "./bmad-github",
       "description": "BMAD + GitHub story workflow with git worktrees for parallel agent development",
-      "version": "2.0.1",
+      "version": "3.0.0",
       "author": {
         "name": "Choucri Fahed"
       },

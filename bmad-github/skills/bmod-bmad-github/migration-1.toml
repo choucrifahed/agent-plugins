@@ -1,0 +1,48 @@
+[migration]
+module = "bmad-github"
+from = "2"
+to = "3"
+title = "Move bmad-github 2.x issues onto Sofia's GitHub ticketing store"
+summary = "Links the GitHub issues bmad-github 2.x created to the migrated v7 tickets, moves them to Sofia's labels, and retires the 2.x issue map, labels and deprecated skills."
+detect = "The repository tracks a `github-issue-map.json` (bmad-github 2.x wrote it to the v6 implementation artifacts folder; `bmad migrate method` may have moved it under an initiative's `archive-v6/`), or `.github/workflows/bmad-story-sync.yml` still reads `sprint-status.yaml`."
+guide = """
+bmad-github 2.x kept its own map from v6 story ids (`1-2`) to issue numbers and its own `status:*` labels. bmad-github 3 keeps
+nothing of its own: each ticket records its issue in its frontmatter (`tracker_id`, `remote`), and status uses the labels of
+Sofia's GitHub store (`backlog`, `in-progress`, `review` by default; done and dropped are closed issues). Never create an issue
+in this migration: every story already has one, and a second would split its history.
+
+1. **Method first.** Check the ticket tree exists: `uv run "{project-root}/_bmad/method/scripts/tickets.py" --project-root "{project-root}" status`
+   lists the stories, with `v6_key` entries in each epic's `tickets/tickets.toml`. If it fails or lists nothing, stop and tell the
+   user to run `bmad migrate method` first. That migration keeps v6 numbers as ids, so 2.x story `1-2` is ticket `1.2`.
+2. **Work in flight carries over.** A story worktree on a 2.x `story/<N>-<M>-<slug>` branch keeps working: Story Build reads
+   ticket `<N>.<M>` from it and reuses it (new 3.x branches are `story/<N>.<M>-<slug>`). The branch predates the migration,
+   so first merge the migrated main branch into it (`git merge main` in that worktree): that brings the v7 `_bmad/` and the
+   ticket tree, where its earlier `bmad-build` spec became the ticket's plan. Open PRs keep their `Closes #N` and sync as usual.
+3. **Adopt.** Invoke the `bmad-github-story-init` skill from the main checkout. It sets up Sofia's GitHub store if needed, finds
+   the 2.x `github-issue-map.json`, previews the adoption (`--dry-run`), and after the user approves: mirrors `tracker_id`,
+   `remote`, `tracker_status` and `assignee` into each ticket, swaps `status:*` labels for the store's labels, adds the `story`
+   type label, and then hands over to Sofia to publish what is still missing (the initiative milestone, epic parent issues,
+   sub-issue and blocked-by links).
+4. **Retire 2.x leftovers, each only with the user's approval:**
+   - Delete the adopted `github-issue-map.json` with `git rm`.
+   - Delete the `status:backlog`, `status:ready`, `status:in-progress`, `status:review` and `status:done` labels once no open
+     issue uses them: `gh label delete <name> --yes`.
+   - Close the 2.x `Epic <N>: <title>` milestones whose issues are all closed: `gh api -X PATCH repos/{owner}/{repo}/milestones/<n> -f state=closed`.
+     Sofia puts initiatives, not epics, on milestones; the epic is now a parent issue.
+   - Keep 2.x type labels (`enhancement`, `documentation`, `qa`, ...): they still describe the issues.
+5. **CI.** If `.github/workflows/bmad-story-sync.yml` exists, invoke the `bmad-github-story-setup-ci` skill to replace it: the 2.x
+   workflow edits `sprint-status.yaml`, which no longer exists.
+6. **Deprecated skills.** `bmad setup` offers to delete `bmad-github-story-create` and `bmad-github-story-dev` (listed in
+   `retired.toml`). A Claude Code plugin install drops them when the plugin updates.
+7. **Settings.** `modules.bmad-github.worktree_root` keeps its name. A value in `_bmad/custom/config.toml` or
+   `config.user.toml` carries over unchanged; a `{repo-name}` placeholder in it still resolves to the main checkout's folder name.
+8. Commit the mirrored ticket files and deletions on the main branch with the user's approval, then report.
+"""
+checklist = [
+  "`tickets.py status` lists every 2.x story as a ticket before anything is written",
+  "No issue was created during the migration",
+  "Every story in the 2.x issue map carries its issue number as `tracker_id`, or is reported as unmatched with the reason",
+  "No open story issue still carries a `status:*` label",
+  "The 2.x issue map, `status:*` labels and epic milestones were removed only with the user's approval",
+  "`.github/workflows/bmad-story-sync.yml`, when present, no longer reads `sprint-status.yaml`",
+]

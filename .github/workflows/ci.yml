@@ -24,3 +24,21 @@ jobs:
 
       - name: Test
         run: npm test
+
+      # BMad's own validators, from the BMad release the module is tested with. BMad's
+      # validate action expects skills/ at the repository root, so run its scripts directly.
+      - uses: actions/checkout@v7
+        with:
+          repository: bmad-code-org/BMAD-METHOD
+          ref: v7.2.1
+          path: .bmad-method
+
+      - uses: astral-sh/setup-uv@v10.3.3
+
+      - name: Validate the BMad module and skills
+        run: |
+          uv run .bmad-method/skills/core-tools/bmad/scripts/validate_manifests.py \
+            --project-root bmad-github
+          for skill in bmad-github/skills/*/; do
+            uv run .bmad-method/tools/validate_skills.py --strict "$skill"
+          done

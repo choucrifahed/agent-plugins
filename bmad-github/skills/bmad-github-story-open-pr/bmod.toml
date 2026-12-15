@@ -1,0 +1,10 @@
+[skill]
+bmod = "bmod-bmad-github"
+source = "github:choucrifahed/agent-plugins/bmad-github/skills"
+
+[skill.help]
+phase = "implement"
+when = "Push a story worktree and open or update its PR (Story Build runs it for you)"
+not_when = "Not on a story/<ref> branch"
+writes = "PR that closes the ticket's issue"
+after = ["bmad-github-story-review"]

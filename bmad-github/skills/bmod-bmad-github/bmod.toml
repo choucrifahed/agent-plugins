@@ -1,0 +1,38 @@
+[bmod]
+code = "bmad-github"
+version = "3.0.0"
+update_source = "github:choucrifahed/agent-plugins/bmad-github/skills"
+changelog_url = "https://github.com/choucrifahed/agent-plugins/blob/main/README.md#upgrading-to-300"
+skills = [
+  "bmad-github-story-init",
+  "bmad-github-story-build",
+  "bmad-github-story-open-pr",
+  "bmad-github-story-review",
+  "bmad-github-story-sync",
+  "bmad-github-story-setup-ci",
+]
+required_skills = [
+  { skill = "bmad", version = "7.2.1", source = "github:bmad-code-org/BMAD-METHOD/skills/core-tools" },
+  { skill = "bmad-agent-po", version = "7.2.1", source = "github:bmad-code-org/BMAD-METHOD/skills/method" },
+  { skill = "bmad-build", version = "7.2.1", source = "github:bmad-code-org/BMAD-METHOD/skills/method" },
+]
+recommended_skills = [
+  { skill = "bmad-code-review", version = "7.2.1", source = "github:bmad-code-org/BMAD-METHOD/skills/method" },
+  { skill = "bmad-retrospective", version = "7.2.1", source = "github:bmad-code-org/BMAD-METHOD/skills/method" },
+]
+pre_install_message = '''
+bmad-github 3 builds on Sofia's GitHub Issues ticketing store and needs the gh CLI (2.94+) and Node.js. Coming from bmad-github 2.x on BMad v6? Run `bmad migrate method` first, then `bmad migrate bmad-github`.
+'''
+post_install_message = '''
+bmad-github is ready. Next: run Story Init (`bmad-github-story-init`) from the main checkout. It connects Sofia's ticket tree to GitHub Issues and adopts any issues bmad-github 2.x created. Then build stories with Story Build (`bmad-github-story-build`).
+'''
+tour_highlights = [
+  { skills = ["bmad-github-story-build"], text = "**One Story, One Worktree, One PR** — claim a ticket's GitHub issue, build it with `bmad-build` in its own git worktree, and open a PR that closes the issue" },
+  { skills = ["bmad-github-story-sync", "bmad-github-story-setup-ci"], text = "**Done Means Merged** — a ticket becomes `done` only after a merged PR closes its issue, synced by hand or by a GitHub Actions workflow" },
+]
+
+# Asked by `bmad setup bmad-github`. Skills read the answer as modules.bmad-github.worktree_root.
+[[bmod.config_questions]]
+key = "worktree_root"
+prompt = "Where should Story Build create its git worktrees? One per story lets several agents build in parallel without colliding. A relative path is resolved against the main checkout."
+default = "{project-root}/../{directory_name}-worktrees"
