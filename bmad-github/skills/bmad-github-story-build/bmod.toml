@@ -1,0 +1,10 @@
+[skill]
+bmod = "bmod-bmad-github"
+source = "github:choucrifahed/agent-plugins/bmad-github/skills"
+
+[skill.help]
+phase = "implement"
+when = "Build the next ready ticket, or a named one, as a GitHub PR in its own git worktree"
+not_when = "No GitHub store (use bmad-build), or a trivial edit"
+writes = "story/<ref>-<slug> worktree, <type>-<slug>-plan.md, PR"
+after = ["bmad-github-story-review", "bmad-github-story-sync"]

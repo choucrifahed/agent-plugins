@@ -1,25 +1,25 @@
 ---
 name: bmad-github-story-build
-description: 'Build one BMad story end-to-end with GitHub: pick the next story from GitHub (or use the current story worktree), claim its issue, create or reuse a git worktree, invoke bmad-build to plan, implement and review it, then push and open a PR that closes the issue. Use when the user invokes the SB menu code in bmad help, or asks to build, implement or develop the next story or a specific story.'
+description: 'Build one BMad ticket end-to-end with GitHub: pick the next ready ticket (or use the current story worktree), claim its GitHub issue, create or reuse a git worktree, invoke bmad-build to plan, implement and review it, then push and open a PR that closes the issue. Use when the user asks to build, implement or develop the next story or a specific ticket on GitHub.'
 ---
 
 # Story Build: GitHub + Worktree around `bmad-build`
 
-`bmad-build` is BMad's official implementation flow: it plans one story, implements it, reviews it with independent
-reviewers, fixes what belongs to the change, and commits locally. It does not own the backlog, pick the next story,
-push, or open a PR. This skill adds exactly those parts:
+`bmad-build` is BMad's implementation flow: it plans one ticket, implements it, reviews it with independent reviewers,
+fixes what belongs to the change, marks its plan `built`, and commits locally. It does not claim the ticket on GitHub,
+create a worktree, push, or open a PR. This skill adds exactly those parts:
 
 1. Load config and detect the working context (main checkout or existing story worktree)
-2. Sync local state with GitHub
-3. Pick the story (from the branch name, the user's request, or the next open GitHub issue)
-4. Check blocking dependencies
-5. Claim the GitHub issue (`status:in-progress` acts as the cross-agent lock)
-6. Create or reuse the story's git worktree
-7. Invoke `bmad-build` on the story
-8. Push the branch, open the PR (`Closes #N`), and set the issue to `status:review`
+2. Sync the ticket tree with GitHub
+3. Pick the ticket (from the branch name, the user's request, or the next ready ticket)
+4. Check it is ready and published
+5. Claim its GitHub issue (`in-progress` acts as the cross-agent lock)
+6. Create or reuse the ticket's git worktree
+7. Invoke `bmad-build` on the ticket
+8. Push the branch, open the PR (`Closes #N`), and move the issue to `review`
 
-This skill is safe to run from `main` **or** from inside a `story/<key>` worktree, so it composes with orchestrators
-that spawn agents in pre-created worktrees.
+This skill is safe to run from the main checkout **or** from inside a `story/<ref>-<slug>` worktree, so it composes with
+orchestrators that spawn agents in pre-created worktrees.
 
 BMad recommends a **fresh chat** for each `bmad-build` run. Start this skill in a new session when you can.
 
@@ -29,46 +29,49 @@ BMad recommends a **fresh chat** for each `bmad-build` run. Start this skill in 
 
 ### Load Config
 
-1. Set `{project-root}` to the output of `git rev-parse --show-toplevel`.
-2. Run:
+1. `{project-root}` is the nearest folder containing `_bmad/`, from the working directory upward. In a linked git
+   worktree that has no `_bmad/`, use the main checkout: the parent of
+   `git rev-parse --path-format=absolute --git-common-dir`.
+2. `{main-checkout}` is the parent of `git rev-parse --path-format=absolute --git-common-dir`.
+3. Run:
    ```
-   uv run {project-root}/_bmad/scripts/resolve_config.py --project-root {project-root} --key modules.bmm.planning_artifacts --key modules.bmm.implementation_artifacts --key modules.bmad-github.worktree_root
+   uv run "{project-root}/_bmad/scripts/resolve_config.py" --project-root "{project-root}" --key modules.bmad-github.worktree_root
    ```
-   If `{project-root}/_bmad/scripts/resolve_config.py` does not exist in this checkout (for example a worktree of a
-   repository that does not commit `_bmad/`), run the same command with `--project-root` set to the main checkout: the
-   parent directory of `git rev-parse --path-format=absolute --git-common-dir`.
-3. Resolve from the JSON output:
-   - `{planning_artifacts}` and `{implementation_artifacts}` — `{project-root}`-prefixed paths; resolve them against
-     the current checkout.
-   - `{worktree_root}` — optional. Default `../{repo-name}-worktrees`. Replace `{repo-name}` with the basename of the
-     main checkout, and resolve a relative value against the main checkout.
-4. If the command fails (including `uv` being unavailable), report its output and HALT:
+4. `{worktree_root}` is `modules.bmad-github.worktree_root`, default `{project-root}/../{repo-name}-worktrees`. Replace
+   `{project-root}` with `{main-checkout}` and `{repo-name}` with the basename of `{main-checkout}`, then resolve a
+   relative value against `{main-checkout}`. `{directory_name}`, if still present, is that basename too.
+5. `{tickets}` stands for `uv run "{project-root}/_bmad/method/scripts/tickets.py" --project-root "{project-root}"`.
+6. Read `{project-root}/_bmad/custom/ticketing-store-config.toml`:
+   - `[tickets] store` must be `github`. Otherwise HALT: "bmad-github 3 builds on Sofia's GitHub Issues store. Run Story
+     Init (SI) first."
+   - `[tickets] repo`, when set, is `{repo}`: pass `-R {repo}` to every `gh issue` call.
+   - `{status-backlog}`, `{status-in-progress}`, `{status-review}` are the labels under `[tickets.status]` for `backlog`,
+     `in-progress` and `review`, default the same words.
+7. If the command fails, `uv` is missing, or `{project-root}/_bmad/method/scripts/tickets.py` does not exist, report the
+   output and HALT:
    ```
-   bmad-github needs BMad v6.12+ and uv. Install uv (https://docs.astral.sh/uv/), then run `npx bmad-method install`.
+   bmad-github 3 needs BMad v7 with the Method module, and uv. Install uv (https://docs.astral.sh/uv/), then run
+   `npx bmad-method` and `bmad setup`. For BMad v6.12, use bmad-github 2.x.
    ```
-   If either `modules.bmm.*` key is missing, HALT and tell the user to install the BMad Method module (`bmm`).
 
 ---
 
 ## Phase 1: Detect Worktree Context
 
-Run these together and record the results:
-
 ```
-git rev-parse --show-toplevel
 git branch --show-current
 ```
 
 | Branch name | Context | Worktree in Phase 6 |
 |---|---|---|
-| `main` (or the repo's main branch) | **main checkout** | Create or reuse one |
-| `story/<key>` | **existing story worktree** | Reuse the current one |
+| the repository's main branch | **main checkout** | Create or reuse one |
+| `story/<…>` | **story worktree** | Reuse the current one |
 | any other branch | **unrecognized** | HALT |
 
 If the branch is unrecognized, print and HALT:
 ```
-Current branch is `<branch>`. Story Build expects `main` or a `story/<key>` branch.
-Switch to `main` (or to the story worktree you want to continue) and re-run.
+Current branch is `<branch>`. Story Build expects the main branch or a story/<ref>-<slug> branch.
+Switch to the main checkout (or to the story worktree you want to continue) and re-run.
 ```
 
 Save `{context}` = `main` | `worktree`.
@@ -77,99 +80,89 @@ Save `{context}` = `main` | `worktree`.
 
 ## Phase 2: Sync First
 
-- **`{context}` is `main`:** invoke the `bmad-github-story-sync` skill and let it finish, then continue here. This
-  matters for correctness, not just freshness: `bmad-build` reads `sprint-status.yaml` from disk, and a PR merged since
-  the last sync would otherwise still look unfinished.
+- **`{context}` is `main`:** invoke the `bmad-github-story-sync` skill and let it finish, then continue here. This is
+  required, not just fresh: on a tracker store `tickets.py next` refuses to run until GitHub state was mirrored.
 - **`{context}` is `worktree`:** run `git fetch origin` and warn once:
   ```
-  ⚠ Running from worktree `<branch>`. sprint-status.yaml here may lag main.
+  ⚠ Running from worktree `<branch>`. Ticket files here may lag the main branch.
     If PRs were merged since this worktree was created, run Story Sync (SY) from the main checkout first.
   ```
-  GitHub `status:*` labels are queried live, so cross-agent coordination stays correct.
+  The GitHub issue is checked live in Phase 5, so cross-agent coordination stays correct.
 
 ---
 
-## Phase 3: Pick the Story
+## Phase 3: Pick the Ticket
 
-Read `{implementation_artifacts}/github-issue-map.json` (story ID such as `1-2` → `{number, url}`). If it does not
-exist, HALT and tell the user to run Story Init (SI) first.
+Determine `{ref}`, first match wins:
 
-BMad requires sprint planning before implementation. If `{implementation_artifacts}/sprint-status.yaml` does not exist,
-HALT:
+1. **`{context}` is `worktree`:** read the ticket from the branch name after `story/`:
+   - `<epic id>.<entry id>-<slug>` (for example `1.2-remove-from-cart`) → `{ref}` = `1.2`.
+   - A bmad-github 2.x branch, `<N>-<M>-<slug>` → `{ref}` = `<N>.<M>`.
+   - Otherwise, the whole suffix names a backlog ticket's file: `{ref}` = `<suffix>.md`.
+2. **The user named a ticket** ("build 1.3", a ticket file, or a title phrase): use it as `{ref}`.
+3. **Otherwise, the next ready ticket:**
+   ```
+   {tickets} next --synced
+   ```
+   Take the first `ready_to_start` row in build order whose `assignee` is empty. If there is none, HALT and say what
+   the tree holds instead:
+   - `ready_to_refine` rows → "Ticket <ref> needs refining first: ask Sofia (bmad-agent-po) to refine it."
+   - `in_progress` rows → name them: other agents are building them.
+   - `blocked` rows → name each with its `waiting_on` or `blocked_reason`.
+   - nothing → "No ticket is ready to start."
+
+Then resolve it:
 ```
-No sprint-status.yaml found. Invoke the `bmad-sprint-planning` skill first (it gates readiness and generates sprint
-tracking), then run Story Init (SI) and Story Build (SB).
+{tickets} find <ref>
 ```
-
-Determine `{story_id}` (e.g. `1-2`):
-
-- **`{context}` is `worktree`:** take the leading `<N>-<M>` segments of the branch name after `story/`.
-- **The user named a story** (e.g. "build 1-3" or "implement story 1.3"): use it. Verify it is in the issue map.
-- **Otherwise, pick the next story from GitHub:**
-  ```
-  gh issue list --state open --label "status:ready" --json number,title,labels --limit 100
-  gh issue list --state open --label "status:backlog" --json number,title,labels --limit 100
-  ```
-  Story issue titles start with `Story <N>.<M>:`. Prefer `status:ready` stories, then `status:backlog`; within each
-  group pick the lowest epic, then the lowest story number. Ignore issues that are not in the issue map. If both lists
-  are empty, HALT:
-  ```
-  No open story with status:ready or status:backlog. Every story is in progress, in review, or done.
-  ```
-
-Then resolve:
-- `{issue_number}` — from the issue map.
-- `{story_key}` — the full `development_status` key in `sprint-status.yaml` whose first two segments equal
-  `{story_id}` (e.g. `1-2-bridge-interface`). Match the numbers exactly, so `1-1` never matches `1-10`. If none
-  matches, use `{story_id}` and warn that the story is not in sprint tracking (suggest re-running `bmad-sprint-planning`).
-- `{story_title}` — from the issue title (text after `Story <N>.<M>: `).
-
-If `{context}` is `worktree` and the branch's key differs from `{story_key}`, keep the branch's key as `{story_key}`.
+A non-zero exit: show its error and HALT. From the output take:
+- `{ref}` — find's `ref`; `{type}` — `story`, `spike` or `bug`; `{title}`; `{plan_file}` — find's `plan`.
+- `{issue_number}` — find's `tracker_id`.
+- `{ticket_key}` — `<ref>-<slug>`, where `<slug>` is `{title}` in kebab-case, cut to 40 characters at a word boundary;
+  for a backlog ticket, the stem of its file. In a story worktree, keep the branch's own suffix as `{ticket_key}`.
 
 ---
 
-## Phase 4: Check Blocking Dependencies
+## Phase 4: Check the Ticket Is Ready and Published
 
-Maximize parallel work: only block on a genuine implementation dependency, never on numbering alone.
+1. **Published:** if `{issue_number}` is empty, the ticket is not on GitHub yet. HALT:
+   ```
+   Ticket {ref} ({title}) has no GitHub issue yet. Ask Sofia (bmad-agent-po) to publish it, then re-run Story Build.
+   ```
+2. **Not blocked:** for a ticket the user named, check `{tickets} next --synced` (in a worktree, `{tickets} next`
+   without `--synced` reads the worktree's copy; skip the check if it refuses). If `{ref}` is in `blocked`, HALT without
+   claiming:
+   ```
+   === Ticket Blocked ===
 
-1. Collect the other stories of the same epic from the issue map (keys starting with `<epic>-`). For each, read its
-   status label:
-   ```
-   gh issue view <number> --json number,title,labels --jq '{n:.number, labels:[.labels[].name]}'
-   ```
-   Stories with `status:done` are complete. All others are candidates. If GitHub is unreachable, fall back to
-   `sprint-status.yaml` and note that the view may be stale.
-2. Read this story in `{planning_artifacts}/epics.md` (and its spec or story file in `{implementation_artifacts}`, if
-   one exists). For each candidate, read its section in `epics.md` and decide: **does this story need code, types,
-   APIs, or infrastructure that the candidate produces?**
-   - Real dependency: importing types the candidate defines, modifying a package it creates, using utilities or APIs
-     it introduces.
-   - Not a dependency: different packages with no shared interface, independent features, sequential numbering alone.
-3. If a genuine dependency is not `status:done`, HALT without claiming the issue:
-   ```
-   === Story Blocked ===
+   Ticket {ref} - {title} waits on: <waiting_on, blocked_reason, or unknown>
 
-   Story {story_id} - {story_title} depends on stories that are not done:
-     - <dep_story_key> (current label: <status>) — <one-line reason>
-
-   Build those first, or name another story: "build <story id>".
+   Build those first, or name another ticket: "build <ref>".
    ```
+   `tickets.py` counts a prerequisite as met once it reaches review, so parallel work is never held back by numbering
+   alone.
+3. **Not finished:** if find's `state` is `done` or `dropped`, HALT and say so — unless the user's request carries new
+   intent for this ticket (for example "address these review findings"); then continue.
 
 ---
 
-## Phase 5: Claim the Story
+## Phase 5: Claim the Issue
 
-The label flip is the cross-agent lock:
+Check the issue live, then flip its label. The label is the cross-agent lock:
 
 ```
-gh issue edit {issue_number} \
-  --remove-label "status:backlog" \
-  --remove-label "status:ready" \
-  --add-label "status:in-progress"
+gh issue view {issue_number} --json state,labels,assignees
 ```
 
-Do not edit `sprint-status.yaml` on `main`. `bmad-build` moves the story to `in-progress` and later `review` inside the
-worktree, and those edits reach `main` with the PR merge.
+- Closed → HALT: the ticket is finished or dropped on GitHub; run Story Sync (SY).
+- Labelled `{status-in-progress}` or `{status-review}` and assigned to someone else, with `{context}` `main` → another
+  agent holds it. HALT and suggest another ticket.
+
+```
+gh issue edit {issue_number} --remove-label "{status-backlog}" --add-label "{status-in-progress}" --add-assignee "@me"
+```
+
+Do not write ticket files on the main branch: the next Story Sync mirrors the new state.
 
 ---
 
@@ -180,98 +173,90 @@ worktree, and those edits reach `main` with the PR merge.
 Reuse it. Print:
 ```
 Reusing worktree: <git rev-parse --show-toplevel>
-Branch:           story/{story_key}
-Issue:            #{issue_number} — status:in-progress
+Branch:           story/{ticket_key}
+Issue:            #{issue_number} — {status-in-progress}
 ```
 
 ### `{context}` is `main`
 
-1. Check for an existing worktree or branch:
+1. Check for an existing worktree or branch, in 3.x form (`story/{ticket_key}`) and, for a migrated ticket, 2.x form
+   (`story/<N>-<M>-*`):
    ```
    git worktree list
-   git branch --list "story/{story_key}"
-   git ls-remote --heads origin "story/{story_key}"
+   git branch --list "story/{ticket_key}"
+   git ls-remote --heads origin "story/{ticket_key}"
    ```
    - **Worktree exists** → reuse it.
    - **Branch exists (locally or remotely), no worktree** →
      ```
-     git fetch origin "story/{story_key}" 2>/dev/null || true
-     git worktree add {worktree_root}/story-{story_key} story/{story_key}
+     git fetch origin "story/{ticket_key}" 2>/dev/null || true
+     git worktree add "{worktree_root}/story-{ticket_key}" "story/{ticket_key}"
      ```
    - **Neither exists** →
      ```
-     git worktree add {worktree_root}/story-{story_key} -b story/{story_key}
+     git worktree add "{worktree_root}/story-{ticket_key}" -b "story/{ticket_key}"
      ```
    If `git worktree add -b` fails because another agent just created the branch, retry without `-b`. If that also
-   fails, the story is being worked on elsewhere: tell the user and HALT.
-2. Change into the worktree (`cd {worktree_root}/story-{story_key}`) and run every later command from there.
-   `{implementation_artifacts}` and `{planning_artifacts}` now resolve against the worktree.
+   fails, the ticket is being worked on elsewhere: tell the user and HALT.
+2. Change into the worktree and run every later command from there. Re-resolve `{project-root}` and `{plan_file}` (run
+   `{tickets} find {ref}` again) so they point inside the worktree.
 3. Print:
    ```
    === Worktree Ready ===
 
-   Story:     {story_id} - {story_title}
-   Branch:    story/{story_key}
-   Worktree:  {worktree_root}/story-{story_key}/
-   Issue:     #{issue_number} — status:in-progress
+   Ticket:    {ref} - {title}
+   Branch:    story/{ticket_key}
+   Worktree:  {worktree_root}/story-{ticket_key}/
+   Issue:     #{issue_number} — {status-in-progress}
    ```
 
 ---
 
-## Phase 7: Build the Story with `bmad-build`
+## Phase 7: Build the Ticket with `bmad-build`
 
-Choose what to hand `bmad-build`, first match wins:
+Invoke the `bmad-build` skill with the ticket ref:
 
-1. **An unfinished spec for this story** — `{implementation_artifacts}/spec-{story_id}-*.md` whose frontmatter `status`
-   is `draft`, `ready-for-dev`, `in-progress`, or `in-review`. Pass its path; `bmad-build` resumes it.
-2. **A legacy story file** from the deprecated Story Create — `{implementation_artifacts}/{story_id}-*.md`. Pass its path
-   as the intent: "Implement the story in `<path>`. Its sprint-status key is `{story_key}`."
-3. **Otherwise** pass the story itself:
-   ```
-   Implement story {story_id} ({story_key}): {story_title}, from {planning_artifacts}/epics.md.
-   Its sprint-status key is {story_key}. GitHub issue #{issue_number}.
-   ```
+```
+Build ticket {ref}.
+```
 
-If the user's request carries its own intent for this story (for example "address these review findings" on a story
-whose spec is already `done`), pass that intent verbatim, followed by the path of the story's latest spec as context.
-
-Invoke the `bmad-build` skill with that input. If `bmad-build` is not available, HALT and tell the user to install or
-update BMad (`npx bmad-method install`, BMad Method module).
+If the user's request carries its own intent for this ticket (for example review findings to address), pass that
+intent, followed by `{plan_file}` as context. If `bmad-build` is not installed, HALT and offer to install it the way
+`{skill-root}/bmod.toml` says this skill was installed (the BMad Method module).
 
 While `bmad-build` runs:
 - Its questions and checkpoints belong to the user. Relay them; never answer them on the user's behalf.
+- It checks that the tree is clean and the branch fits the ticket: the `story/{ticket_key}` branch carries the ref.
 - It commits locally and does not push. Leave its commits as they are.
 - When it finishes, it offers next actions such as creating a pull request. Do not take that offer: Phase 8 opens the PR
   with the issue link.
 
-After `bmad-build` exits, find `{spec_file}`: the `spec-{story_id}-*.md` file it wrote or updated in
-`{implementation_artifacts}`.
+After `bmad-build` exits, read the frontmatter `status` of `{plan_file}`:
 
-- **Its frontmatter `status` is `done`** → continue to Phase 8.
-- **Otherwise** (the user chose "Approve and stop", or `bmad-build` halted for an intent gap or a failure) → do not
-  push. Print and stop:
+- **`built`** (or `done`) → continue to Phase 8.
+- **Anything else** (the user approved the plan and stopped, or `bmad-build` halted for an intent gap or a failure) → do
+  not push. Print and stop:
   ```
   === Story Build Paused ===
 
-  Story:   {story_id} - {story_title}
-  Spec:    {spec_file} (status: <status>)
-  Branch:  story/{story_key}
-  Issue:   #{issue_number} — status:in-progress
+  Ticket:  {ref} - {title}
+  Plan:    {plan_file} (status: <status>)
+  Branch:  story/{ticket_key}
+  Issue:   #{issue_number} — {status-in-progress}
 
-  Resume with Story Build (SB) from this worktree; bmad-build picks the spec up where it stopped.
+  Resume with Story Build (SB) from this worktree; bmad-build picks the plan up where it stopped.
   ```
 
-Then check `git status --porcelain`. `bmad-build` declares any files it left uncommitted as residual artifacts. If
-there are any, show them and ask the user whether to commit them, discard them, or leave them out of the PR. HALT and
-wait for the answer.
+Then check `git status --porcelain`. If `bmad-build` left files uncommitted, show them and ask the user whether to commit
+them, discard them, or leave them out of the PR. HALT and wait for the answer.
 
 ---
 
 ## Phase 8: Push and Open the PR
 
-Invoke the `bmad-github-story-open-pr` skill with `{story_id}`, `{story_key}`, `{story_title}`, `{issue_number}`, and
-`{record_file}` = `{spec_file}`. It pushes the branch, opens the PR (or comments on the existing one), syncs labels, and
-moves the issue to `status:review`.
+Invoke the `bmad-github-story-open-pr` skill with `{ref}`, `{type}`, `{title}`, `{ticket_key}`, `{issue_number}`, and
+`{plan_file}`. It pushes the branch, opens the PR (or comments on the existing one), syncs labels, and moves the issue to
+`{status-review}`.
 
 ---
 
@@ -280,11 +265,11 @@ moves the issue to `status:review`.
 ```
 === Story Built ===
 
-Story:   {story_id} - {story_title}
-Spec:    {spec_file}
-Branch:  story/{story_key}
+Ticket:  {ref} - {title}
+Plan:    {plan_file}
+Branch:  story/{ticket_key}
 PR:      <pr_url>
-Issue:   #{issue_number} — status:review
+Issue:   #{issue_number} — {status-review}
 Labels:  <shared label set>
 
 Next steps:

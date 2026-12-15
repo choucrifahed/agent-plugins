@@ -1,0 +1,10 @@
+[skill]
+bmod = "bmod-bmad-github"
+source = "github:choucrifahed/agent-plugins/bmad-github/skills"
+
+[skill.help]
+phase = "implement"
+when = "After a story PR merges, or before picking the next ticket"
+not_when = "Inside a story worktree (run it from the main checkout)"
+writes = "ticket tracker_status and assignee; removes merged worktrees and branches"
+after = ["bmad-github-story-build"]

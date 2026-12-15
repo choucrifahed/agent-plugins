@@ -1,0 +1,43 @@
+[module]
+role = "GitHub delivery loop around BMad's ticket tree: one git worktree and one PR per ticket, done only after the PR merges."
+not_for = "Planning, slicing, or publishing tickets (Sofia, bmad-agent-po), or building without GitHub (bmad-build)."
+docs_url = "https://github.com/choucrifahed/agent-plugins#bmad-github"
+rules = [
+  "Needs Sofia's GitHub Issues store: Story Init sets it up.",
+  "Story Build syncs first: tickets.py next needs --synced on a tracker store.",
+  "A ticket is done only when a merged PR closed its issue; never mark it done by hand.",
+  "Run Story Init, Story Sync, and Story Setup CI from the main checkout; Story Review and Story Open PR from a story worktree.",
+]
+
+[[routes]]
+kind = "entry"
+when = "Tickets exist but are not on GitHub, or coming from bmad-github 2.x"
+recommend = "bmad-github-story-init"
+why = "Sets up Sofia's GitHub store, adopts 2.x issues, then publishes."
+topic = "bmad-github/v2-to-v3"
+
+[[routes]]
+kind = "state"
+when = "A ticket is ready to start and the repo is on GitHub"
+recommend = "bmad-github-story-build"
+alt = ["bmad-build"]
+why = "Claims the issue, builds in its own worktree, opens the PR."
+
+[[routes]]
+kind = "state"
+when = "A story PR was merged"
+recommend = "bmad-github-story-sync"
+alt = ["bmad-github-story-setup-ci"]
+why = "Mirrors closed issues as done and cleans up worktrees; CI can do it on merge."
+
+[[routes]]
+kind = "intent"
+when = "Second opinion on an open story PR"
+recommend = "bmad-github-story-review"
+why = "Runs bmad-code-review on the PR and pushes fixes."
+
+[[slots]]
+module = "method"
+when = "Building tickets as GitHub PRs, several agents in parallel"
+recommend = "bmad-github-story-build"
+why = "Wraps bmad-build with an issue claim, a worktree per ticket, and a PR that closes the issue."

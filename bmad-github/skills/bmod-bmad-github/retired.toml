@@ -1,0 +1,6 @@
+# Skills this module no longer ships. `bmad setup` offers to delete any still installed. A retired name is never reused.
+# Both wrapped BMad v6 skills (`bmad-create-story`, `bmad-dev-story`) that BMad v7 removed; Story Build replaces them.
+removed = [
+  "bmad-github-story-create",
+  "bmad-github-story-dev",
+]
